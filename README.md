@@ -33,6 +33,7 @@ code-factory/
 ├── scripts/
 │   ├── validate.mjs            # 校验 frontmatter / 命名 / 行数
 │   └── build-marketplace.mjs   # 生成 Claude Code 插件市场清单
+├── zcode/workflow/             # ZCode 工作流脚本（.dwf.ts，非技能，不受技能规范约束）
 ├── install.sh
 ├── plugins/                    # 由 build-marketplace 生成，勿手改
 └── .claude-plugin/marketplace.json

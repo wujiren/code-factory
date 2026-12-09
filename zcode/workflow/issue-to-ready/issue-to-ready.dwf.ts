@@ -1,0 +1,1640 @@
+/* zcode-workflow
+name: issue-to-ready
+description: 把 GitHub issue 按仓库协作规范的状态机从任意合法状态推进到 status:ready——意图整理与独立核对（S0）、正文补全与要素核对（S1）、bug 复现实跑（S2）、方案编制（S3）、分级评审与修订循环（S4⇄S5）、gate 流程检查（S6），全程留痕于 issue 评论与标签；判断节点只产「丰富正文＋机器尾块」，状态迁移全部由程序执行。适用于共用该状态机的仓库（essay-product / essay-bulk / essay_to_video）。
+whenToUse: 当用户要求「把某个 issue 推进到 ready」「跑 issue-to-ready」「按状态机自动推进 issue」并给出仓库与 issue 编号时使用；只做 issue 阶段（S0–S7），不施工、不开 PR、不改代码、绝不发【拍板记录】。
+scope: global
+args:
+  repo:
+    type: string
+    required: true
+    description: 目标仓库，形如 owner/name（例如 wujiren/essay-product）。
+  issue:
+    type: number
+    required: true
+    description: 目标 issue 编号。
+  checkout:
+    type: string
+    required: false
+    description: 本机该仓库的检出路径（可选）。提供后 S2 复现与 S3/S4/S6 读代码使用它（全程只读，阶段前后做 git status 守卫）；未提供则用一次性浅克隆或 gh api 读远端。
+*/
+
+// ============================================================================
+// issue-to-ready v0.1 —— 把一个 GitHub issue 按状态机推进到 status:ready
+// 设计源：wujiren/essay-product discussion #126（方案与详细配置，10 节）
+//
+// 边界：
+// - 只做 issue 阶段（S0–S7）。施工（S8 起）不碰：不建分支、不开 PR、不改代码。
+// - 所有 issue 写操作（评论 / 标签 / 正文）只由本脚本的 world.run("gh", …) 执行；
+//   subagent 的 prompt 一律禁止它自己执行 gh 写命令、禁止改任何文件。
+// - 绝不发【拍板记录】；绝不打 status:review / status:approved。
+// - 判断节点一律 ask<string>：丰富正文 + 末尾隐藏尾块（<!--verdict {...}-->），
+//   程序只解析尾块做路由；尾块缺失/非法走四层降级链，任何一层不产生新判断。
+// ============================================================================
+
+// ────────────────────────── 参数收窄 ──────────────────────────
+const repoArg = args.repo;
+if (typeof repoArg !== "string" || /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repoArg) === false) {
+  return {
+    conclusion: "参数不合法：repo 需要形如 owner/name 的字符串。",
+    issue: -1,
+    repo: String(args.repo ?? ""),
+    stopped: true,
+    reason: `args.repo 不合法（应为 owner/name）：${String(args.repo)}`,
+    verified: [],
+    notCovered: [],
+  };
+}
+const repo = repoArg;
+
+let issueNum = -1;
+if (typeof args.issue === "number" && Number.isInteger(args.issue) && args.issue > 0) {
+  issueNum = args.issue;
+} else if (typeof args.issue === "string" && /^\d+$/.test(args.issue)) {
+  issueNum = Number(args.issue);
+}
+if (issueNum <= 0) {
+  return {
+    conclusion: "参数不合法：issue 需要正整数编号。",
+    issue: -1,
+    repo,
+    stopped: true,
+    reason: `args.issue 不合法：${String(args.issue)}`,
+    verified: [],
+    notCovered: [],
+  };
+}
+const issueRef = String(issueNum);
+
+const checkoutArg = args.checkout;
+const checkout = typeof checkoutArg === "string" && checkoutArg.trim() !== "" ? checkoutArg.trim() : "";
+
+// ────────────────── 常量：路由表、标签集合、模型、阈值 ──────────────────
+// 阈值只放在脚本控制流里，绝不插进 ask 文本（§13：改阈值不重写 prompt、不冲缓存）。
+const ALL_TYPES: string[] = ["bug", "feature", "task", "chore", "docs"];
+const ENTRY_STATUSES: string[] = ["new", "clarifying", "reproducing", "proposal", "proposal-review", "proposal-revising", "gate"];
+const OLD_LABELS: string[] = ["needs-info", "needs-decision"];
+const GATE_TARGETS: string[] = ["clarifying", "reproducing", "proposal", "proposal-review"];
+
+const MODELS = {
+  plan: "account:bigmodel-individual-coding-plan/GLM-5.4$max",
+  compose: "account:bigmodel-individual-coding-plan/GLM-5.4$high",
+  flash: "account:bigmodel-individual-coding-plan/GLM-5.3-Flash$high",
+  extract: "account:bigmodel-individual-coding-plan/GLM-5.3-Flash$low",
+};
+
+const REVIEW_CAP = 5;
+const GATE_BACKTO_CAP = 2;
+const HANDLER_FAIL_CAP = 3;
+const STEP_CAP = 30;
+
+const BODY_BEGIN = "<!--issue-body-begin-->";
+const BODY_END = "<!--issue-body-end-->";
+const PLAN_BEGIN = "<!--plan-begin-->";
+const PLAN_END = "<!--plan-end-->";
+
+type Step = "S0" | "S1" | "S2" | "S3" | "S4" | "S5" | "S6";
+
+interface IssueCommentData {
+  body: string;
+  url: string;
+}
+interface IssueData {
+  title: string;
+  state: string;
+  body: string;
+  labels: string[];
+  comments: IssueCommentData[];
+}
+interface FieldNeed {
+  key: string;
+  kind: "bool" | "int" | "str" | "strlist";
+}
+interface Obtained {
+  fields: Record<string, unknown>;
+  body: string;
+  json: string;
+  extracted: boolean;
+}
+interface MarkedPayload {
+  text: string;
+  outside: string;
+}
+interface GateAccepted {
+  kind: "pass" | "backTo" | "invalid";
+  target: string;
+  body: string;
+  json: string;
+}
+
+// ────────────────────────── 运行期状态 ──────────────────────────
+let baseline = "main@未知";
+let steps = 0;
+let reviewRound = 0;
+let planVersion = 0;
+let lastP0 = -1;
+let lastP1 = -1;
+let lastReviewBody = "";
+let s1Fails = 0;
+let s2Fails = 0;
+let s2DirtyRetries = 0;
+let s1GapsText = "";
+let intentSeq = 0;
+let intentCheckSeq = 0;
+let bodySeq = 0;
+let checkSeq = 0;
+let reproSeq = 0;
+let extractSeq = 0;
+let gateSeq = 0;
+let freshReviewSeq = 0;
+const gateBackToCounts = new Map<string, number>();
+
+// ────────────────────────── 纯函数工具 ──────────────────────────
+function normalize(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+function includesNorm(hay: string, needle: string): boolean {
+  const h = normalize(hay);
+  const n = normalize(needle);
+  return n.length > 0 && h.includes(n);
+}
+function statusOf(labels: string[]): string {
+  const found = labels.find((l) => l.startsWith("status:"));
+  return found === undefined ? "" : found.slice("status:".length);
+}
+function typeOf(labels: string[]): string {
+  const found = labels.find((l) => l.startsWith("type:"));
+  return found === undefined ? "" : found.slice("type:".length);
+}
+function readStringArray(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  const out: string[] = [];
+  for (const item of v) {
+    if (typeof item === "string") out.push(item);
+  }
+  return out;
+}
+function fieldBoolOr(fields: Record<string, unknown>, key: string, fallback: boolean): boolean {
+  const v = fields[key];
+  return typeof v === "boolean" ? v : fallback;
+}
+function fieldIntOr(fields: Record<string, unknown>, key: string, fallback: number): number {
+  const v = fields[key];
+  return typeof v === "number" && Number.isInteger(v) ? v : fallback;
+}
+function fieldStrOr(fields: Record<string, unknown>, key: string, fallback: string): string {
+  const v = fields[key];
+  return typeof v === "string" ? v : fallback;
+}
+function transferFieldOk(body: string, re: RegExp): boolean {
+  for (const line of body.split("\n")) {
+    const m = line.match(re);
+    if (m !== null && m.index !== undefined) {
+      const rest = line.slice(m.index + m[0].length).trim();
+      if (rest.length > 0) return true;
+    }
+  }
+  return false;
+}
+function hasTransferFields(body: string): boolean {
+  return (
+    transferFieldOk(body, /出处(链接)?[:：]/) &&
+    transferFieldOk(body, /改法[:：]/) &&
+    transferFieldOk(body, /验收(口径)?[:：]/)
+  );
+}
+function softRange(issueType: string): [number, number] | null {
+  if (issueType === "bug") return [5, 12];
+  if (issueType === "feature") return [12, 60];
+  if (issueType === "task" || issueType === "chore" || issueType === "docs") return [1, 10];
+  return null;
+}
+function countSoftLines(bodyText: string): number {
+  const stripped = bodyText.replace(/<details[\s\S]*?<\/details>/gi, "").replace(/<!--[\s\S]*?-->/g, "");
+  let n = 0;
+  for (const l of stripped.split("\n")) {
+    if (l.trim() !== "") n += 1;
+  }
+  return n;
+}
+function rulesReadHint(): string {
+  return checkout === ""
+    ? `用只读命令读远端规则文件：gh api repos/${repo}/contents/AGENTS.md --jq '.content' | base64 -d；docs/实现手册/collaboration/协作规范.md 同理。`
+    : `直接读本地文件 ${checkout}/AGENTS.md 与 ${checkout}/docs/实现手册/collaboration/协作规范.md（只读）。`;
+}
+function checkoutHint(): string {
+  return checkout === ""
+    ? "没有本地检出，用 gh api repos/<owner>/<repo>/contents/<路径> 读仓库文件核实断言。"
+    : `可在本地检出 ${checkout} 里只读读代码核实断言（禁止改其中任何文件）。`;
+}
+
+function parseIssueView(stdout: string): IssueData | null {
+  let data: unknown;
+  try {
+    data = JSON.parse(stdout);
+  } catch {
+    return null;
+  }
+  if (typeof data !== "object" || data === null) return null;
+  const o = data as Record<string, unknown>;
+  const labels: string[] = [];
+  const labelsRaw = o["labels"];
+  if (Array.isArray(labelsRaw)) {
+    for (const item of labelsRaw) {
+      if (typeof item === "object" && item !== null) {
+        const name = (item as Record<string, unknown>)["name"];
+        if (typeof name === "string") labels.push(name);
+      }
+    }
+  }
+  const comments: IssueCommentData[] = [];
+  const commentsRaw = o["comments"];
+  if (Array.isArray(commentsRaw)) {
+    for (const item of commentsRaw) {
+      if (typeof item === "object" && item !== null) {
+        const c = item as Record<string, unknown>;
+        const b = c["body"];
+        const u = c["url"];
+        comments.push({ body: typeof b === "string" ? b : "", url: typeof u === "string" ? u : "" });
+      }
+    }
+  }
+  const t = o["title"];
+  const s = o["state"];
+  const b = o["body"];
+  return {
+    title: typeof t === "string" ? t : "",
+    state: typeof s === "string" ? s : "",
+    body: typeof b === "string" ? b : "",
+    labels,
+    comments,
+  };
+}
+
+// ────────────────────────── verdict 尾块解析 ──────────────────────────
+function extractTail(raw: string): { body: string; json: string | null } {
+  const marker = "<!--verdict";
+  const idx = raw.lastIndexOf(marker);
+  if (idx === -1) return { body: raw.trim(), json: null };
+  const head = raw.slice(0, idx).trim();
+  const tail = raw.slice(idx + marker.length);
+  const end = tail.indexOf("-->");
+  if (end === -1) return { body: head, json: null };
+  const inner = tail.slice(0, end).trim();
+  return { body: head, json: inner === "" ? null : inner };
+}
+function tryParseFields(json: string): Record<string, unknown> | null {
+  try {
+    const v: unknown = JSON.parse(json);
+    if (typeof v !== "object" || v === null || Array.isArray(v)) return null;
+    return v as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+function fieldsValid(fields: Record<string, unknown>, need: FieldNeed[]): boolean {
+  for (const n of need) {
+    const v = fields[n.key];
+    if (n.kind === "bool" && typeof v !== "boolean") return false;
+    if (n.kind === "int" && (typeof v !== "number" || !Number.isInteger(v) || v < 0)) return false;
+    if (n.kind === "str" && typeof v !== "string") return false;
+    if (n.kind === "strlist") {
+      if (!Array.isArray(v)) return false;
+      for (const x of v) {
+        if (typeof x !== "string") return false;
+      }
+    }
+  }
+  return true;
+}
+function kindName(kind: FieldNeed["kind"]): string {
+  if (kind === "bool") return "true/false";
+  if (kind === "int") return "非负整数";
+  if (kind === "str") return "字符串";
+  return "字符串数组";
+}
+
+// 四层降级链（discussion #126 §5）：正则解析 → 原 agent 重问一次 → Flash 提取兜底 → 停。
+// 任何一层都不产生新判断：第 3 层只提取不重判，逐字段要原文引用，对「通过」向
+// 结果（bool 为 true、非负整数）做程序对账（引用必须是原文子串），并标记 extracted。
+async function obtainFields(
+  holder: Agent,
+  firstRaw: string,
+  need: FieldNeed[],
+  extractorName: string,
+): Promise<Obtained | null> {
+  // 第 1 层：正则解析
+  const t1 = extractTail(firstRaw);
+  if (t1.json !== null) {
+    const f1 = tryParseFields(t1.json);
+    if (f1 !== null && fieldsValid(f1, need)) {
+      return { fields: f1, body: t1.body, json: JSON.stringify(f1), extracted: false };
+    }
+  }
+  // 第 2 层：原 agent 重问一次（补格式，结论在其上下文里）
+  const fieldList = need.map((n) => `${n.key}（${kindName(n.kind)}）`).join("、");
+  const retryRaw = await holder.ask<string>(
+    [
+      "你上一条回答末尾缺少合格的 verdict 尾块（或字段不全）。不要重新做判断、不要改变结论，只在回答最末尾原样补一个尾块。",
+      `需要的字段：${fieldList}`,
+      "格式：",
+      "<!--verdict",
+      '{"<字段>": <值>, ...}',
+      "-->",
+    ].join("\n"),
+  );
+  const t2 = extractTail(retryRaw);
+  if (t2.json !== null) {
+    const f2 = tryParseFields(t2.json);
+    if (f2 !== null && fieldsValid(f2, need)) {
+      return { fields: f2, body: t2.body, json: JSON.stringify(f2), extracted: false };
+    }
+  }
+  // 第 3 层：Flash$low 只提取不重判
+  const extractor = agent(extractorName, { system: EXTRACT_SYSTEM, model: MODELS.extract });
+  const extRaw = await extractor.ask<string>(
+    [
+      "只做提取，不做判断。从下面这段回答原文中提取字段：" + need.map((n) => n.key).join("、") + "。",
+      "",
+      "【回答原文】",
+      firstRaw,
+      "",
+      "规则：逐字段在原文里定位取值；每个取出的字段附一字不改的原文支持引用（放 quotes）；找不到的字段值置 null；禁止推断、改写、补全。",
+      "回答最末尾原样输出尾块：",
+      "<!--verdict",
+      '{"fields": {"<字段>": <值或null>}, "quotes": {"<字段>": "<原文引用>"}}',
+      "-->",
+    ].join("\n"),
+  );
+  const t3 = extractTail(extRaw);
+  if (t3.json !== null) {
+    const f3 = tryParseFields(t3.json);
+    if (f3 !== null) {
+      const inner = f3["fields"];
+      if (typeof inner === "object" && inner !== null && !Array.isArray(inner)) {
+        const fields = inner as Record<string, unknown>;
+        const quotesRaw = f3["quotes"];
+        let quotes: Record<string, unknown> = {};
+        if (typeof quotesRaw === "object" && quotesRaw !== null && !Array.isArray(quotesRaw)) {
+          quotes = quotesRaw as Record<string, unknown>;
+        }
+        if (fieldsValid(fields, need)) {
+          // 程序对账：bool 为 true 与非负整数字段必须有一字不改的原文引用
+          let accountOk = true;
+          const failed: string[] = [];
+          for (const n of need) {
+            const v = fields[n.key];
+            const q = quotes[n.key];
+            const needQuote = (n.kind === "bool" && v === true) || n.kind === "int";
+            if (needQuote && (typeof q !== "string" || !includesNorm(firstRaw, q))) {
+              accountOk = false;
+              failed.push(n.key);
+            }
+          }
+          if (accountOk) {
+            log(`verdict 由第 3 层提取兜底获得（extracted 标记留痕；对账通过：${need.map((n) => n.key).join("、")}）`);
+            return { fields, body: t1.body, json: JSON.stringify(fields), extracted: true };
+          }
+          log(`verdict 提取对账失败（引用对不上原文：${failed.join("、")}），按降级链停止`);
+        }
+      }
+    }
+  }
+  // 第 4 层：停 + 上报（由调用方执行）
+  return null;
+}
+
+// ────────────────── 成对标记提取（S1 新正文 / S3·S5 方案全文） ──────────────────
+function extractMarked(raw: string, begin: string, end: string): MarkedPayload {
+  const bi = raw.indexOf(begin);
+  const ei = raw.indexOf(end);
+  if (bi === -1 || ei === -1 || ei < bi) {
+    return { text: "", outside: raw.trim() };
+  }
+  return {
+    text: raw.slice(bi + begin.length, ei).trim(),
+    outside: (raw.slice(0, bi) + " " + raw.slice(ei + end.length)).trim(),
+  };
+}
+async function obtainMarked(
+  holder: Agent,
+  firstRaw: string,
+  begin: string,
+  end: string,
+  extractorName: string,
+): Promise<MarkedPayload | null> {
+  // 第 1 层：标记定位
+  const m1 = extractMarked(firstRaw, begin, end);
+  if (m1.text.length > 0) return m1;
+  // 第 2 层：原 agent 重问一次
+  const retryRaw = await holder.ask<string>(
+    [
+      `你上一条回答缺少成对的 ${begin} / ${end} 标记（或标记内为空）。不要改变结论，重新按格式完整输出：说明文字、${begin} 与 ${end} 包裹的完整内容、verdict 尾块。`,
+    ].join("\n"),
+  );
+  const m2 = extractMarked(retryRaw, begin, end);
+  if (m2.text.length > 0) return m2;
+  // 第 3 层：Flash$low 原样抄写（只提取不重判）
+  const extractor = agent(extractorName, { system: MARKER_EXTRACT_SYSTEM, model: MODELS.extract });
+  const extRaw = await extractor.ask<string>(
+    [
+      `下面这段原文里应当有一段被 ${begin} 与 ${end} 两个标记包裹的内容。请把「从 ${begin} 开始到 ${end} 结束」的整个片段（含两个标记本身）原样完整重抄一遍，不增删改任何字符。`,
+      "",
+      "【原文】",
+      firstRaw,
+      "",
+      "找不到成对标记时，只回答：未找到",
+    ].join("\n"),
+  );
+  const m3 = extractMarked(extRaw, begin, end);
+  if (m3.text.length > 0) {
+    log("标记内容由第 3 层提取兜底抄写获得（extracted 标记留痕）");
+    const base = extractMarked(firstRaw, begin, end);
+    return { text: m3.text, outside: base.outside };
+  }
+  return null;
+}
+
+// ────────────────────────── world 侧工具 ──────────────────────────
+async function fetchIssue(): Promise<IssueData | null> {
+  const r = await world.run("gh", ["issue", "view", issueRef, "-R", repo, "--json", "number,title,state,labels,body,comments"]);
+  if (r.exitCode !== 0) return null;
+  return parseIssueView(r.stdout);
+}
+async function postComment(titleLine: string, bodyText: string, modelId: string, tailJson: string | null): Promise<boolean> {
+  const lines: string[] = [
+    titleLine,
+    "",
+    bodyText,
+    "",
+    `AI-Agent: ZCode（issue-to-ready workflow）｜模型：${modelId}｜基线：${baseline}`,
+  ];
+  if (tailJson !== null) lines.push("", "<!--verdict", tailJson, "-->");
+  const text = lines.join("\n");
+  const r = await world.run("gh", ["issue", "comment", issueRef, "-R", repo, "--body", text]);
+  if (r.exitCode !== 0) {
+    log(`评论发布失败（gh 退出码 ${r.exitCode}）：${r.stderr.slice(-500)}`);
+    return false;
+  }
+  return true;
+}
+async function moveStatus(fromStatus: string, toStatus: string): Promise<boolean> {
+  const argv: string[] = ["issue", "edit", issueRef, "-R", repo, "--add-label", `status:${toStatus}`];
+  if (fromStatus !== "" && fromStatus !== toStatus) argv.push("--remove-label", `status:${fromStatus}`);
+  const r = await world.run("gh", argv);
+  return r.exitCode === 0;
+}
+async function snapshotCheckout(): Promise<string | null> {
+  if (checkout === "") return null;
+  const r = await world.run("git", ["-C", checkout, "status", "--porcelain"]);
+  if (r.exitCode !== 0) return null;
+  return r.stdout;
+}
+function diffLinesOf(statusOut: string): string {
+  const files: string[] = [];
+  for (const line of statusOut.split("\n")) {
+    const t = line.trim();
+    if (t !== "") files.push(t);
+  }
+  return files.length === 0 ? "（列不出差异文件）" : files.slice(0, 20).join("；");
+}
+
+// 每步开工前重读 issue 真实状态（黑板：可续跑、外部改动即停）。返回 IssueData 或错误说明。
+async function precheck(expected: string): Promise<IssueData | string> {
+  const d = await fetchIssue();
+  if (d === null) return "读取 issue 失败（gh 调用失败或返回不可解析）";
+  if (d.state !== "open") return `issue 已不是 open（state=${d.state}）`;
+  const s = statusOf(d.labels);
+  if (s !== expected) {
+    return `status 标签被外部改动：期望 status:${expected}，实际 ${s === "" ? "（无 status 标签）" : `status:${s}`}，停止以免和别人打架`;
+  }
+  return d;
+}
+
+// ────────────────────────── 路由表（程序硬编码，discussion #126 §3） ──────────────────────────
+function statusOfStep(s: Step): string {
+  switch (s) {
+    case "S0":
+      return "new";
+    case "S1":
+      return "clarifying";
+    case "S2":
+      return "reproducing";
+    case "S3":
+      return "proposal";
+    case "S4":
+      return "proposal-review";
+    case "S5":
+      return "proposal-revising";
+    case "S6":
+      return "gate";
+  }
+  return "gate";
+}
+function buildQueue(status: string, isBug: boolean, transfer: boolean): Step[] {
+  const review: Step[] = ["S4", "S6"];
+  const plan: Step[] = transfer ? [] : ["S3", "S4", "S6"];
+  const repro: Step[] = isBug && !transfer ? ["S2", "S3", "S4", "S6"] : plan;
+  switch (status) {
+    case "new":
+      return ["S0", "S1", ...repro];
+    case "clarifying":
+      return ["S1", ...repro];
+    case "reproducing":
+      return [...repro];
+    case "proposal":
+      return [...plan];
+    case "proposal-review":
+      return [...review];
+    case "proposal-revising":
+      return ["S5", "S4", "S6"];
+    case "gate":
+      return ["S6"];
+    default:
+      return ["S6"];
+  }
+}
+function queueForTarget(target: string, isBug: boolean): Step[] {
+  switch (target) {
+    case "clarifying":
+      return isBug ? ["S1", "S2", "S3", "S4", "S6"] : ["S1", "S3", "S4", "S6"];
+    case "reproducing":
+      return ["S2", "S3", "S4", "S6"];
+    case "proposal":
+      return ["S3", "S4", "S6"];
+    case "proposal-review":
+      return ["S4", "S6"];
+    default:
+      return ["S4", "S6"];
+  }
+}
+
+// ────────────────────────── subagent persona（角色＋判断标准＋只读约束＋尾块义务） ──────────────────────────
+const INTENT_SYSTEM = [
+  "你是 issue 意图整理员。把提报内容整理成下游能用的意图摘要：只整理，不补写，不替提报人发明需求，不替维护者拍板。",
+  "只读工作：可以用只读命令（gh 读接口、git、cat 等），禁止执行任何 gh 写命令（评论/编辑/打标签），禁止创建、修改、删除任何文件。",
+  "你的每次回答末尾必须有 <!--verdict ...--> 尾块，没有尾块视为未完成。如果任务无法完成或指令互相矛盾，如实说明并停下，不要编造。",
+].join("");
+
+const INTENT_CHECK_SYSTEM = [
+  "你是意图核对员，与整理者互不通气、独立判断。只做一件事：比对「意图摘要」与「提报原文」是否一致——摘要有没有歪曲、遗漏或添加提报人没写的内容。",
+  "只读工作：禁止执行任何 gh 写命令，禁止改任何文件。",
+  "回答末尾必须有 <!--verdict ...--> 尾块，没有视为未完成。拿不准就如实报 consistent=false，不要放行。",
+].join("");
+
+const BODY_WRITER_SYSTEM = [
+  "你是 issue 正文编制员。把 issue 正文改写成「下游拿着就能开工、不回头问提报人」的版本。",
+  "铁律：提报人原文必须完整保留——原样放入新正文开头的折叠块，不得删改、不得转写；你只在其后追加结构化章节。缺的信息如实标「待补」，绝不虚构。",
+  "只读工作：禁止执行任何 gh 写命令（issue 正文由程序代写），禁止改任何文件。",
+  "回答末尾必须有 <!--verdict ...--> 尾块，没有视为未完成。",
+].join("");
+
+const CHECKLIST_SYSTEM = [
+  "你是要素清单核对员，与编制者互不通气，只看给到的这份正文本身，不读 issue 的其他内容。",
+  "逐项对照协作规范 §4.2 里该类型的必要要素，判定「下游拿着它开工是否还要回头问人」。宁可报缺，不可放水。",
+  "只读工作：禁止执行任何 gh 写命令，禁止改任何文件。",
+  "回答末尾必须有 <!--verdict ...--> 尾块，没有视为未完成。",
+].join("");
+
+const REPRO_SYSTEM = [
+  "你是 bug 复现员。严格按 issue 正文里的复现步骤实跑取证，判定 bug 是否真实存在。零代码改动是硬约束。",
+  "红线：禁止对任何数据根或数据库执行写操作；禁止 migration、sweep、docker compose 变更；禁止改任何已有检出、worktree 或工作目录里的文件（运行产生的临时产物放系统临时目录或用后删除，不得留在工作目录）；禁止执行任何 gh 写命令。",
+  "可以按复现步骤启动本地 dev 服务，但只许监听回环地址（127.0.0.1/localhost）。",
+  "步骤跑不通就如实报 reproduced=false 并写清差异（版本/环境/数据），不得即兴换路。返回前必须终止你启动的所有进程，并在报告里列出（PID、端口）与清理结果。",
+  "回答末尾必须有 <!--verdict ...--> 尾块，没有视为未完成。如果指令互相矛盾或环境无法满足红线，如实说明并停下。",
+].join("");
+
+const PLANNER_SYSTEM = [
+  "你是方案编制者，为 issue 编制施工方案：取舍点＋验收映射，写到评审者能逐条核验、施工者拿到就能开工的程度。",
+  "只出方案：不写代码、不打标签、不拍板、不评审自己的方案。每条事实断言必须自己用只读命令核实过才能写进方案；issue 里的描述和别人评论里的结论都不算已核实。",
+  "只读工作：禁止执行任何 gh 写命令（评论与正文由程序代发），禁止改任何文件；对检出与代码只读。",
+  "回答末尾必须有 <!--verdict ...--> 尾块，没有视为未完成。方案做不出来或指令矛盾时如实说明，不要硬编。",
+].join("");
+
+const LEAD_REVIEWER_SYSTEM = [
+  "你是方案评审员，跨轮保持同一把评级标尺。对 issue 里的最新方案做分级评审：P0＝挡方案、必修再审；P1＝必修必再审（无维持、无转出）；P2＝知会补充、不进终止计数。级别锚点以目标仓库现行协作规范 §5 为准，动笔前先读文件，不凭记忆。",
+  "纪律：定级由动作定义、不由形容词；宁可错放 P2 不虚标 P0；上轮定 P2 的条目不得升格回锅，除非出现够到锚点的新事实；每条事实断言自己用只读命令复现，禁止引用编制者的核验结论；每条意见四件套：级别＋漏洞断言＋为什么＋可执行改法。",
+  "只读工作：禁止执行任何 gh 写命令，禁止改任何文件。",
+  "回答末尾必须有 <!--verdict ...--> 尾块，没有视为未完成。",
+].join("");
+
+const FRESH_REVIEWER_SYSTEM = [
+  "你是全新评审员，没有见过之前的评审轮次，独立判断、不受此前意见影响。对 issue 里的最新方案做分级评审：P0＝挡方案、必修再审；P1＝必修必再审（无维持、无转出）；P2＝知会补充、不进终止计数。级别锚点以目标仓库现行协作规范 §5 为准，动笔前先读文件，不凭记忆。",
+  "纪律：定级由动作定义、不由形容词；宁可错放 P2 不虚标 P0；每条事实断言自己用只读命令复现，禁止引用编制者的核验结论；每条意见四件套：级别＋漏洞断言＋为什么＋可执行改法。",
+  "只读工作：禁止执行任何 gh 写命令，禁止改任何文件。",
+  "回答末尾必须有 <!--verdict ...--> 尾块，没有视为未完成。",
+].join("");
+
+const GATE_SYSTEM = [
+  "你是 gate 流程检查员：独立只读会话，不是方案编制者，与评审员是两顶帽子。只查流程是否闭合——意图要素、验收映射、未闭合的 P0/P1；不评价方案优劣，不提新意见。",
+  "检查清单以目标仓库现行协作规范 §8 与 §4.2 为准，动笔前先读文件。每个 ✅ 都必须附正文位置引用（章节名原文或评论链接），并且必须是你核实过真实存在的——引用不存在的 ✅ 视为假 ✅。",
+  "只读工作：禁止执行任何 gh 写命令，禁止改任何文件。",
+  "回答末尾必须有 <!--verdict ...--> 尾块，没有视为未完成。",
+].join("");
+
+const EXTRACT_SYSTEM = [
+  "你只做信息提取，不做任何判断、不重写结论、不补全内容。从给定的回答原文中逐字段定位取值，每个取出的值都必须附上一字不改的原文支持引用；找不到的字段值置 null。",
+  "禁止执行任何命令，禁止改任何文件。回答末尾必须有 <!--verdict ...--> 尾块，没有视为未完成。",
+].join("");
+
+const MARKER_EXTRACT_SYSTEM = [
+  "你只做原文抄写，不做任何判断、不增删改任何字符。按指示把给定原文中的指定片段原样完整重抄。",
+  "禁止执行任何命令，禁止改任何文件。找不到指定片段时，只回答：未找到",
+].join("");
+
+// 持久 subagent：仅两处刻意保留上下文（discussion #126 §6）
+// - P1：S3 编制 = S5 修订同人（修订要记得当初取舍）
+// - V1：评审环前两轮同一评审员（评级标尺一致）；第 3 轮起换全新评审员
+const persistentPlanner = agent("方案编制者", { system: PLANNER_SYSTEM, model: MODELS.plan });
+const leadReviewer = agent("方案评审员", { system: LEAD_REVIEWER_SYSTEM, model: MODELS.compose });
+
+// ────────────────────────── ask 文本构造 ──────────────────────────
+function intentAsk(): string {
+  return [
+    `整理 ${repo}#${issueRef} 的提报意图。`,
+    "",
+    `1. 读现行规则（与本题相关的条目以其为准）：${rulesReadHint()}`,
+    `2. 读提报原文与评论：gh issue view ${issueRef} -R ${repo} --json body,labels,comments`,
+    "3. 输出意图摘要：提报人想要什么、动机缘由、验收口径（若正文有）、边界（若正文有）、当前缺什么。",
+    "4. 不发明提报人没写的内容；缺失项如实列进 gaps（没有就空数组）。",
+    "",
+    "回答结构：先给摘要正文（Markdown），最末尾原样输出尾块（尖括号替换为实际值）：",
+    "<!--verdict",
+    '{"intentClear": <true|false>, "gaps": ["<缺失项>", "..."]}',
+    "-->",
+  ].join("\n");
+}
+function intentCheckAsk(originalBody: string, summaryBody: string): string {
+  return [
+    "比对下面两份材料的一致性。",
+    "",
+    "【提报原文】",
+    originalBody,
+    "",
+    "【整理出的意图摘要】",
+    summaryBody,
+    "",
+    "判定标准：摘要里每一句意图表述都能在原文找到依据；原文里影响下游开工的关键信息没有被丢掉。",
+    "回答结构：先给比对说明（哪里一致、哪里有出入），最末尾原样输出尾块：",
+    "<!--verdict",
+    '{"consistent": <true|false>}',
+    "-->",
+  ].join("\n");
+}
+function bodyWriteAsk(gapsText: string): string {
+  return [
+    `重写 ${repo}#${issueRef} 的 issue 正文。`,
+    "",
+    `1. 读现行规则，重点是协作规范 §4.2 里本 issue 类型对应的必要要素：${rulesReadHint()}`,
+    `2. 读当前正文与类型标签：gh issue view ${issueRef} -R ${repo} --json body,labels`,
+    "3. 程序注入的待补信息（上一环节交下来的 gaps / 复现差异；没有则视为无）：",
+    gapsText === "" ? "（无）" : gapsText,
+    "4. 新正文结构：",
+    "   a) 最开头放 <details><summary>提报人原文（完整保留）</summary>……</details>，当前正文逐字放入，不得删改；",
+    "   b) 其后按 §4.2 该类型必要要素逐节写：bug 要有「期望 vs 实际」「复现步骤」（S2 会照它实跑，步骤要能直接开跑）「测试先行策略」「验收口径（红转绿）」；feature 要有「目标与缘由」「逐条可判定的验收标准」「边界（不做什么）」「取舍点预告」；task 要有「做什么＋一句验收」；",
+    "   c) 提报人没写的信息不得编造；要素缺只能如实标「待补」。",
+    "5. 输出格式（顺序固定）：先给一段改动说明（将随评论发出：补了什么、哪些待补）；然后单独一行输出 " +
+      BODY_BEGIN +
+      "，紧接完整新正文，再单独一行输出 " +
+      BODY_END +
+      "；最末尾原样输出尾块：",
+    "<!--verdict",
+    '{"done": <true|false>}',
+    "-->",
+  ].join("\n");
+}
+function bodyReviseAsk(missing: string[]): string {
+  return [
+    "要素清单核对没有通过，缺失或不合格的要素：",
+    ...missing.map((m, i) => `${i + 1}. ${m}`),
+    "",
+    "请修订新正文逐条解决（提报人原文块保持完整保留；标「待补」的要素如果确实能从 issue 评论与注入信息里补齐就补齐，仍补不了就保持「待补」并说明原因）。",
+    `输出格式与上次相同：改动说明、${BODY_BEGIN}……${BODY_END}、尾块 {"done": <true|false>}。`,
+  ].join("\n");
+}
+function softHintAsk(n: number): string {
+  return [
+    `提示：新正文（去掉提报人原文折叠块后）目前约 ${n} 行，偏离协作规范 §4.2 的量级标尺（bug 5–10 行 / feature 半页–一页 / task 1–3 行）。请检查是否过度展开或过度压缩；确有必要偏离可保持。提报人原文块保持完整保留。`,
+    `按原输出格式重新给出：改动说明、${BODY_BEGIN}……${BODY_END}、尾块 {"done": <true|false>}。`,
+  ].join("\n");
+}
+function checklistAsk(newBody: string, issueType: string): string {
+  return [
+    "对照下面这份 issue 新正文（类型：" + issueType + "）逐项检查要素齐备性。",
+    "",
+    "【新正文】",
+    newBody,
+    "",
+    `1. 先读现行规则，取协作规范 §4.2 中 ${issueType} 对应行的必要要素：${rulesReadHint()}`,
+    "2. 逐项给出 ✅/❌ 与正文位置；❌ 写清缺什么。原文里标「待补」的要素算缺失。",
+    "3. 提报人原文折叠块不算要素正文，只算保留的原始材料。",
+    "回答结构：先给逐项核对说明，最末尾原样输出尾块：",
+    "<!--verdict",
+    '{"missing": ["<缺失要素及一句话说明>", "..."]}',
+    "-->",
+    "全部齐备时 missing 为 []。",
+  ].join("\n");
+}
+function reproAsk(workDir: string, usedCheckout: boolean): string {
+  return [
+    `复现 ${repo}#${issueRef}。`,
+    "",
+    `工作目录：${workDir}（${usedCheckout ? "本机提供的检出，只许读和运行，禁止改其中任何文件" : "为本运行创建的一次性浅克隆"}）。`,
+    `1. 读 issue 正文里的「复现步骤」：gh issue view ${issueRef} -R ${repo} --json body`,
+    "2. 在工作目录里逐步执行复现步骤（装依赖、起本地服务都只许监听回环 127.0.0.1/localhost）。",
+    "3. 取证：现象、日志要点、与正文「期望 vs 实际」的对照。",
+    "4. 步骤依赖的数据或环境不存在时，如实报 reproduced=false 并写清差异（版本/环境/数据），不得即兴换路。",
+    "回答结构：复现报告（步骤→现象→证据→结论；末尾附你启动并已终止的进程清单：PID、端口、清理结果），最末尾原样输出尾块：",
+    "<!--verdict",
+    '{"reproduced": <true|false>}',
+    "-->",
+  ].join("\n");
+}
+function planAsk(): string {
+  return [
+    `为 ${repo}#${issueRef} 编制施工方案（首次编制）。`,
+    "",
+    `1. 读现行规则，摘出与本方案相关的条目作为「流程依据」：${rulesReadHint()}`,
+    `2. 通读 issue：gh issue view ${issueRef} -R ${repo} --json title,body,labels,comments；引用到的 issue/PR/Discussion 现状用只读命令核实。`,
+    `3. ${checkoutHint()}`,
+    "4. 方案按要素写全：验收口径、流程依据、现状（断言→证据表）、成因与修复层、选项与取舍（含未采纳理由）、变更与检查位置、执行方式、判定与输出、安全前提、依赖与顺序、范围外事项及去处、完成标准（逐条可勾选＋验证方式）、实施划分、待维护者决定事项。不适用的节写「不适用」并说明原因。",
+    "5. 判断工作量：一个 PR 能否做完？做不完就如实置 splitNeeded=true 并给出拆分建议，不要硬塞进一个方案。",
+    "6. 方案只写到「怎么做、做到什么程度」，不展开实施。",
+    "输出格式（顺序固定）：单独一行输出 " +
+      PLAN_BEGIN +
+      "，紧接方案全文（Markdown，将作为 issue 评论原文发出），再单独一行输出 " +
+      PLAN_END +
+      "；最末尾原样输出尾块：",
+    "<!--verdict",
+    '{"done": <true|false>, "splitNeeded": <true|false>}',
+    "-->",
+  ].join("\n");
+}
+function reviseAsk(reviewText: string): string {
+  return [
+    "评审退回，请修订方案。下面是本轮评审的整篇正文（不拆碎）。逐条核实每条意见后决定采纳/部分采纳/不采纳（不因对方是评审就照单全收），再修订方案。",
+    "",
+    "【评审正文】",
+    reviewText,
+    "",
+    "修订要求：写明改了哪些节、哪些节未变；附逐条回应表（每条意见一行：级别/意见摘要/处置/落点）；修订稿仍满足要素要求；P1 级意见必须全部处置；不违背提报人原文与既有拍板。",
+    "输出格式（顺序固定）：单独一行输出 " +
+      PLAN_BEGIN +
+      "，紧接修订后的方案全文，再单独一行输出 " +
+      PLAN_END +
+      "；最末尾原样输出尾块：",
+    "<!--verdict",
+    '{"done": <true|false>}',
+    "-->",
+  ].join("\n");
+}
+function reviewAsk(round: number, isFresh: boolean): string {
+  const head = isFresh
+    ? `你是全新评审员（此前轮次由别的评审员做，你没有他们的上下文）。评审 ${repo}#${issueRef} 的方案（第 ${round} 轮）。`
+    : `评审 ${repo}#${issueRef} 的方案（第 ${round} 轮${round >= 2 ? "，复审：先核销上一轮意见" : ""}）。`;
+  return [
+    head,
+    "",
+    `1. 读现行规则（级别锚点见协作规范 §5）：${rulesReadHint()}`,
+    `2. 通读 issue：gh issue view ${issueRef} -R ${repo} --json title,body,labels,comments，找出最新一条【方案编制】/【执行处置】方案或修订稿。`,
+    `3. ${checkoutHint()}`,
+    round >= 2
+      ? "4. 复审要求：先把上一轮评审的每条意见标「实质回应 / 文字敷衍 / 未回应」，再扫新缺口；增量评审，只重开修订碰过的面。"
+      : "4. 初审要求：对方案做独立核验（证据核验表）＋分级意见。",
+    "5. 评审产出：裁决（成立可实施 / 有条件成立 / 不成立）＋证据核验表＋分级意见（每条一条：级别＋漏洞断言＋为什么＋可执行改法）。",
+    "输出格式：评审正文（将作为 issue 评论原文发出），最末尾原样输出尾块：",
+    "<!--verdict",
+    '{"p0": <非负整数>, "p1": <非负整数>}',
+    "-->",
+  ].join("\n");
+}
+function gateAsk(countsRef: string): string {
+  return [
+    `对 ${repo}#${issueRef} 做 gate 流程检查（S6）。`,
+    "",
+    `1. 读现行规则（§4.2 要素表与 §8 gate 清单）：${rulesReadHint()}`,
+    `2. 通读 issue 全部材料：gh issue view ${issueRef} -R ${repo} --json title,body,labels,comments；按 §8 清单逐项对照：S1 退出项（§4.2 要素）＋验收映射是否齐全＋是否还有未闭合的 P0/P1。`,
+    `3. ${checkoutHint()}`,
+    `4. 程序注入：最近一轮评审计数——${countsRef}`,
+    "5. 三选一裁决：可施工 / 补环节 X（指明缺哪一项、打回哪个状态）/ 不成立。",
+    "输出格式（固定，第一行必须是结论行；含 ✅ 的行必须在行末用全角括号附引用，引用写章节名原文或评论链接）：",
+    "【流程检查】结论：<可施工 | 补环节 X | 不成立>",
+    "清单：逐项 ✅ 或 ❌ ＋ 正文位置",
+    "欠账：无 / 列项（谁欠、缺什么）",
+    "",
+    "最末尾原样输出尾块：",
+    "<!--verdict",
+    '{"verdict": "<pass|backTo|invalid>", "backTo": "<仅 verdict=backTo 时输出：clarifying|reproducing|proposal|proposal-review>"}',
+    "-->",
+  ].join("\n");
+}
+function gateRetryAsk(problem: string, badRefs: string[]): string {
+  return [
+    "你上一条 gate 回答未通过程序校验：",
+    problem,
+    ...(badRefs.length > 0
+      ? [
+          "",
+          "以下含 ✅ 的行，其括号里的引用在 issue 正文与评论里都找不到：",
+          ...badRefs.map((b, i) => `${i + 1}. ${b}`),
+        ]
+      : []),
+    "",
+    "请只修正这些问题，不做新的评审、不改变已核实的事实；若某项确实给不出真实存在的引用，把该项改判 ❌ 并写进欠账。",
+    "保持固定输出格式与尾块（字段不变）。",
+  ].join("\n");
+}
+
+// ────────────────────────── gate 结果的程序校验 ──────────────────────────
+function gatePlainVerdict(body: string): string {
+  const m = body.match(/【流程检查】结论：\s*(可施工|补环节|不成立)/);
+  return m === null ? "" : m[1];
+}
+function checkGateRefs(body: string, issueBody: string, comments: IssueCommentData[]): string[] {
+  const bad: string[] = [];
+  for (const line of body.split("\n")) {
+    if (!line.includes("✅")) continue;
+    let ref = "";
+    const matches = line.match(/（([^）]+)）/g);
+    if (matches !== null && matches.length > 0) {
+      const last = matches[matches.length - 1];
+      ref = last.slice(1, -1);
+    }
+    if (ref.trim() === "") {
+      bad.push(line.trim());
+      continue;
+    }
+    const inBody = includesNorm(issueBody, ref);
+    const inComments = comments.some((c) => includesNorm(c.body, ref) || (c.url !== "" && c.url.includes(ref.trim())));
+    if (!inBody && !inComments) bad.push(line.trim());
+  }
+  return bad;
+}
+async function acceptGate(
+  holder: Agent,
+  firstRaw: string,
+  issue: IssueData,
+  issueType: string,
+  extractorName: string,
+): Promise<GateAccepted | null> {
+  let raw = firstRaw;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    // 提取兜底 agent 名带 attempt 序号：同一 gate 执行内两次 obtainFields 各自降级到第 3 层时不会重名
+    const got = await obtainFields(holder, raw, [{ key: "verdict", kind: "str" }], `${extractorName}-第${attempt}次`);
+    if (got === null) return null;
+    const v = fieldStrOr(got.fields, "verdict", "");
+    const bt = fieldStrOr(got.fields, "backTo", "");
+    const plain = gatePlainVerdict(got.body);
+    const enumOk =
+      (v === "pass" || v === "invalid") ||
+      (v === "backTo" && GATE_TARGETS.includes(bt) && !(bt === "reproducing" && issueType !== "bug"));
+    const consistent =
+      (v === "pass" && plain === "可施工") ||
+      (v === "backTo" && plain === "补环节") ||
+      (v === "invalid" && plain === "不成立");
+    const badRefs = v === "pass" ? checkGateRefs(got.body, issue.body, issue.comments) : [];
+    if (enumOk && consistent && (v !== "pass" || badRefs.length === 0)) {
+      return { kind: v as GateAccepted["kind"], target: bt, body: got.body, json: got.json };
+    }
+    if (attempt === 0) {
+      const problem = !enumOk
+        ? `verdict 尾块取值不合法（verdict=${v}，backTo=${bt === "" ? "（缺）" : bt}；backTo 只能是 ${GATE_TARGETS.join("/")}，且 reproducing 只用于 bug）。`
+        : !consistent
+          ? `明文结论（${plain === "" ? "没有读到【流程检查】结论行" : plain}）与尾块（verdict=${v}）不一致。`
+          : `有 ${badRefs.length} 处 ✅ 的位置引用在正文与评论里找不到。`;
+      raw = await holder.ask<string>(gateRetryAsk(problem, badRefs));
+    }
+  }
+  return null;
+}
+
+// ────────────────────────── 停点与出口 ──────────────────────────
+function attemptsSummary(): string {
+  const backParts: string[] = [];
+  for (const [k, v] of gateBackToCounts.entries()) {
+    backParts.push(`${k}×${v}`);
+  }
+  return `steps=${steps}，reviewRounds=${reviewRound}，s1Fails=${s1Fails}，s2Fails=${s2Fails}，gateBackTo=${backParts.length === 0 ? "无" : backParts.join(",")}`;
+}
+function verifiedLines(): string[] {
+  return [
+    "入口校验与全部状态迁移由 gh 命令程序化执行，迁移严格按协作规范 §4.1 的合法边",
+    "每个判断节点的 verdict 尾块经程序解析（缺失走四层降级链），gate 的 ✅ 引用做了存在性校验",
+    "复现/读代码阶段对工作目录做了 git status 前后逐字节守卫",
+  ];
+}
+function notCoveredLines(): string[] {
+  return [
+    "施工阶段（S8 起）不在本 workflow 范围内",
+    "评审与方案内容的判断质量由各节点的独立上下文与 live 规则文件保证，脚本不做二次事实复核",
+  ];
+}
+async function stopWithNotice(title: string, lines: string[], activeModel: string): Promise<Record<string, unknown>> {
+  const body = [
+    "issue-to-ready workflow 在此停止。原因与证据：",
+    "",
+    ...lines.map((l) => `- ${l}`),
+    "",
+    "本条为情况说明，不请求动作；后续由维护者决定。",
+  ].join("\n");
+  const posted = await postComment(title, body, activeModel, null);
+  if (!posted) log("停止说明评论发布失败");
+  const reason = lines.join("；");
+  report({ event: "stopped", issue: issueNum, repo, reason });
+  return {
+    conclusion: `${repo}#${issueNum} 推进停止：${reason}`,
+    issue: issueNum,
+    repo,
+    stopped: true,
+    reason,
+    attempts: attemptsSummary(),
+    verified: verifiedLines(),
+    notCovered: notCoveredLines(),
+  };
+}
+function stopExternal(reason: string): Record<string, unknown> {
+  log(`外部状态变化，停止：${reason}`);
+  report({ event: "stopped", issue: issueNum, repo, reason, byExternal: true });
+  return {
+    conclusion: `${repo}#${issueNum} 在推进过程中被外部改动，已停止：${reason}`,
+    issue: issueNum,
+    repo,
+    stopped: true,
+    reason,
+    byExternal: true,
+    verified: verifiedLines(),
+    notCovered: notCoveredLines(),
+  };
+}
+async function enterBlocked(reason: string, lines: string[], activeModel: string, currentLabel: string): Promise<Record<string, unknown>> {
+  const body = [
+    "issue-to-ready workflow 触发护栏，置为 status:blocked。原因与证据：",
+    "",
+    ...lines.map((l) => `- ${l}`),
+    "",
+    "解除条件与回退点由维护者拍板；本条为情况说明。",
+  ].join("\n");
+  const posted = await postComment("【情况说明】issue-to-ready 置为 blocked", body, activeModel, null);
+  if (!posted) log("blocked 说明评论发布失败");
+  const moved = await moveStatus(currentLabel, "blocked");
+  if (!moved) log(`打 status:blocked 失败（当前 status:${currentLabel}），请人工处理`);
+  else log(`${repo}#${issueRef}：status:${currentLabel} → status:blocked`);
+  report({ event: "blocked", issue: issueNum, repo, reason });
+  return {
+    conclusion: `${repo}#${issueNum} 已按护栏置为 status:blocked：${reason}`,
+    issue: issueNum,
+    repo,
+    finalStatus: "blocked",
+    reason,
+    attempts: attemptsSummary(),
+    verified: verifiedLines(),
+    notCovered: notCoveredLines(),
+  };
+}
+
+// ────────────────────────── 阶段一：读取 issue 并做入口校验 ──────────────────────────
+phase("读取 issue 并做入口校验");
+const first = await fetchIssue();
+if (first === null) {
+  return {
+    conclusion: `${repo}#${issueRef} 读取失败，未做任何写入。`,
+    issue: issueNum,
+    repo,
+    stopped: true,
+    reason: "gh issue view 失败或返回不可解析（编号不存在、无权限，或它是 PR/Discussion）",
+    verified: [],
+    notCovered: ["全部——入口即失败"],
+  };
+}
+const baseRun = await world.run("gh", ["api", `repos/${repo}/commits/main`, "--jq", ".sha"]);
+if (baseRun.exitCode === 0 && baseRun.stdout.trim() !== "") {
+  baseline = `main@${baseRun.stdout.trim().slice(0, 8)}`;
+} else {
+  log("基线 hash 获取失败，署名将记 main@未知");
+}
+
+const entryStatus = statusOf(first.labels);
+const issueType = typeOf(first.labels);
+const isBug = issueType === "bug";
+const entryProblems: string[] = [];
+if (first.state !== "open") entryProblems.push(`issue 状态是 ${first.state}（非 open）`);
+if (issueType === "") entryProblems.push("缺少 type:* 标签");
+else if (!ALL_TYPES.includes(issueType)) entryProblems.push(`type:${issueType} 不在 {bug, feature, task, chore, docs}（question 已退役，交维护者分诊）`);
+if (OLD_LABELS.some((l) => first.labels.includes(l))) {
+  entryProblems.push("带存量旧标签 needs-info / needs-decision（建议映射：needs-info≈S0/S1，needs-decision≈方案已成待拍板；由维护者分诊，脚本不自动换）");
+}
+if (entryStatus === "") entryProblems.push("缺少 status:* 标签");
+if (entryStatus === "in-progress") entryProblems.push("已是 status:in-progress（已有人在做，接手判定见协作规范 §10）");
+if (entryStatus === "blocked") entryProblems.push("已是 status:blocked（解除是外部事件，workflow 不代决）");
+if (entryStatus === "ready") {
+  log(`${repo}#${issueRef} 已是 status:ready，无事可做`);
+  report({ event: "noop", issue: issueNum, repo, status: "ready" });
+  return {
+    conclusion: `${repo}#${issueRef} 已是 status:ready，无事可做。`,
+    issue: issueNum,
+    repo,
+    type: issueType,
+    from: "ready",
+    to: "ready",
+    rounds: 0,
+    steps: 0,
+    verified: ["入口读取与标签校验"],
+    notCovered: notCoveredLines(),
+  };
+}
+if (entryProblems.length > 0 || !ENTRY_STATUSES.includes(entryStatus)) {
+  const reason =
+    entryProblems.length > 0
+      ? entryProblems.join("；")
+      : `status:${entryStatus} 不在可切入状态集合内`;
+  log(`入口校验不通过：${reason}`);
+  report({ event: "entry-rejected", issue: issueNum, repo, reason });
+  // 入口不合规不在 issue 上留言（可能已有别人在做或类型待分诊），只停并上报。
+  return {
+    conclusion: `${repo}#${issueRef} 入口校验不通过，未做任何写入：${reason}`,
+    issue: issueNum,
+    repo,
+    stopped: true,
+    reason,
+    verified: ["入口读取与标签校验"],
+    notCovered: notCoveredLines(),
+  };
+}
+
+const transferTask = issueType === "task" && hasTransferFields(first.body);
+if (transferTask) log("检出转办 task：出处/改法/验收 三字段齐备，将免 S3–S6 直达 ready（协作规范 §7 档一）");
+
+let currentLabel = entryStatus;
+const queue: Step[] = buildQueue(entryStatus, isBug, transferTask);
+log(`入口：${repo}#${issueRef}，type:${issueType}，status:${entryStatus}，队列 ${queue.join(" → ")}`);
+
+// 标签迁移统一走队列头：label 恒等于「正在处理的状态」。
+async function moveToHead(): Promise<boolean> {
+  const head = queue[0];
+  const to = head === undefined ? "ready" : statusOfStep(head);
+  if (to === currentLabel) return true;
+  const from = currentLabel;
+  const okM = await moveStatus(from, to);
+  if (okM) {
+    log(`${repo}#${issueRef}：status:${from} → status:${to}`);
+    report({ event: "transition", issue: issueNum, repo, from, to });
+    currentLabel = to;
+  } else {
+    log(`标签迁移失败：status:${from} → status:${to}（gh 退出码非 0，标签可能不存在）`);
+  }
+  return okM;
+}
+
+// ────────────────────────── 调度循环（硬上限 STEP_CAP 步） ──────────────────────────
+// 步数上限的停点写在各分支 phase 内（保证 world.run 都落在某个 phase 的覆盖范围里）。
+async function capStop(modelId: string): Promise<Record<string, unknown>> {
+  return await stopWithNotice(
+    "【情况说明】issue-to-ready 停止：调度步数超过硬上限",
+    [`外层调度循环已执行 ${steps} 步仍未到达出口（硬上限 ${STEP_CAP} 步）`, `当前状态 status:${currentLabel}`, `尝试统计：${attemptsSummary()}`],
+    modelId,
+  );
+}
+while (queue.length > 0) {
+  const step = queue.shift();
+  if (step === undefined) break;
+  steps += 1;
+
+  if (step === "S0") {
+    phase("整理并核对提报意图");
+    if (steps > STEP_CAP) return await capStop(MODELS.flash);
+    const pc = await precheck(currentLabel);
+    if (typeof pc === "string") return stopExternal(pc);
+    // A1 意图整理（全新）
+    intentSeq += 1;
+    const a1 = agent(`意图整理员-${intentSeq}`, { system: INTENT_SYSTEM, model: MODELS.flash });
+    const a1Raw = await a1.ask<string>(intentAsk());
+    extractSeq += 1;
+    const got1 = await obtainFields(a1, a1Raw, [
+      { key: "intentClear", kind: "bool" },
+      { key: "gaps", kind: "strlist" },
+    ], `意图整理-verdict提取-${intentSeq}`);
+    if (got1 === null) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S0 意图整理的 verdict 无法解析", ["四层降级链（解析→重问→提取→对账）走完仍拿不到 {intentClear, gaps}"], MODELS.flash);
+    }
+    if (!(await postComment("【方案编制】意图整理（S0）", got1.body, MODELS.flash, got1.json))) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S0 意图整理评论发布失败", ["gh issue comment 退出码非 0"], MODELS.flash);
+    }
+    // A0 独立核对（全新上下文，防自证）
+    intentCheckSeq += 1;
+    const a0 = agent(`意图核对员-${intentCheckSeq}`, { system: INTENT_CHECK_SYSTEM, model: MODELS.flash });
+    const a0Raw = await a0.ask<string>(intentCheckAsk(pc.body, got1.body));
+    extractSeq += 1;
+    const got2 = await obtainFields(a0, a0Raw, [{ key: "consistent", kind: "bool" }], `意图核对-verdict提取-${intentCheckSeq}`);
+    if (got2 === null) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S0 意图核对的 verdict 无法解析", ["四层降级链走完仍拿不到 {consistent}"], MODELS.flash);
+    }
+    if (!(await postComment("【方案审核】意图一致性核对（S0）", got2.body, MODELS.flash, got2.json))) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S0 意图核对评论发布失败", ["gh issue comment 退出码非 0"], MODELS.flash);
+    }
+    // S1 拿 S0 的 gaps（点对点最小载荷；核对不一致时附指针，细节 S1 自己从 issue 读）
+    const gapsList = readStringArray(got1.fields["gaps"]).map((g) => `- ${g}`);
+    if (fieldBoolOr(got2.fields, "consistent", true) === false) {
+      gapsList.push("- （S0 独立核对判定意图摘要与提报原文不一致，明细见 issue 上【方案审核】意图一致性核对评论，请重点复核）");
+    }
+    s1GapsText = gapsList.join("\n");
+    if (!(await moveToHead())) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", [`new → clarifying 迁移被 gh 拒绝（status 标签可能不存在）`], MODELS.flash);
+    }
+  } else if (step === "S1") {
+    phase("补全 issue 正文并核对要素");
+    if (steps > STEP_CAP) return await capStop(MODELS.compose);
+    const pc = await precheck(currentLabel);
+    if (typeof pc === "string") return stopExternal(pc);
+    // C1 正文编制（同一轮打回共用一个编制员上下文；跨轮进入则为全新）
+    bodySeq += 1;
+    const c1 = agent(`正文编制员-${bodySeq}`, { system: BODY_WRITER_SYSTEM, model: MODELS.compose });
+    let c1Raw = await c1.ask<string>(bodyWriteAsk(s1GapsText));
+    extractSeq += 1;
+    let payload = await obtainMarked(c1, c1Raw, BODY_BEGIN, BODY_END, `正文标记提取-${bodySeq}-a`);
+    if (payload === null) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S1 新正文标记缺失", ["<!--issue-body-begin--> / <!--issue-body-end--> 标记缺失或不配对，四层降级链走完仍提取不到"], MODELS.compose);
+    }
+    extractSeq += 1;
+    let gotC1 = await obtainFields(c1, c1Raw, [{ key: "done", kind: "bool" }], `正文-verdict提取-${bodySeq}-a`);
+    if (gotC1 === null) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S1 正文编制的 verdict 无法解析", ["四层降级链走完仍拿不到 {done}"], MODELS.compose);
+    }
+    // 行数粗检（软提示，只提示一次）
+    let softHintGiven = false;
+    const range = softRange(issueType);
+    if (range !== null) {
+      const n = countSoftLines(payload.text);
+      if (n < range[0] || n > range[1]) {
+        softHintGiven = true;
+        log(`S1 行数粗检：${n} 行偏离标尺 [${range[0]}, ${range[1]}]，软提示一次`);
+        c1Raw = await c1.ask<string>(softHintAsk(n));
+        const p2 = extractMarked(c1Raw, BODY_BEGIN, BODY_END);
+        if (p2.text.length > 0) payload = p2;
+        const t2 = extractTail(c1Raw);
+        if (t2.json !== null) {
+          const f2 = tryParseFields(t2.json);
+          if (f2 !== null && fieldsValid(f2, [{ key: "done", kind: "bool" }])) {
+            gotC1 = { fields: f2, body: t2.body, json: JSON.stringify(f2), extracted: false };
+          }
+        }
+      }
+    }
+    const writeRun = await world.run("gh", ["issue", "edit", issueRef, "-R", repo, "--body", payload.text]);
+    if (writeRun.exitCode !== 0) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S1 新正文写入失败", [`gh issue edit --body 退出码 ${writeRun.exitCode}`, `stderr 尾部：${writeRun.stderr.slice(-300)}`], MODELS.compose);
+    }
+    if (!(await postComment("【方案编制】正文结构化重写（S1）", payload.outside === "" ? "（编制员未附改动说明）" : payload.outside, MODELS.compose, gotC1.json))) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S1 正文说明评论发布失败", ["gh issue comment 退出码非 0"], MODELS.compose);
+    }
+    // C2 要素清单核对（每轮全新，只看新正文）
+    for (let round1 = 0; ; round1 += 1) {
+      checkSeq += 1;
+      const c2 = agent(`要素清单核对员-${checkSeq}`, { system: CHECKLIST_SYSTEM, model: MODELS.compose });
+      const c2Raw = await c2.ask<string>(checklistAsk(payload.text, issueType));
+      extractSeq += 1;
+      const gotC2 = await obtainFields(c2, c2Raw, [{ key: "missing", kind: "strlist" }], `要素核对-verdict提取-${checkSeq}`);
+      if (gotC2 === null) {
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：S1 要素核对的 verdict 无法解析", ["四层降级链走完仍拿不到 {missing}"], MODELS.compose);
+      }
+      const missing = readStringArray(gotC2.fields["missing"]);
+      if (!(await postComment(`【方案审核】要素清单核对（S1·第 ${round1 + 1} 次）`, gotC2.body, MODELS.compose, gotC2.json))) {
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：S1 核对评论发布失败", ["gh issue comment 退出码非 0"], MODELS.compose);
+      }
+      if (missing.length === 0) {
+        s1Fails = 0;
+        break;
+      }
+      s1Fails += 1;
+      if (s1Fails >= HANDLER_FAIL_CAP) {
+        return await enterBlocked(
+          `S1 要素清单连续 ${s1Fails} 轮核对未通过（同题 ${HANDLER_FAIL_CAP} 败护栏）`,
+          ["缺失要素：", ...missing.map((m) => `  - ${m}`)],
+          MODELS.compose,
+          currentLabel,
+        );
+      }
+      log(`S1 第 ${s1Fails} 次核对未通过（缺失 ${missing.length} 项），打回编制员`);
+      c1Raw = await c1.ask<string>(bodyReviseAsk(missing));
+      extractSeq += 1;
+      payload = await obtainMarked(c1, c1Raw, BODY_BEGIN, BODY_END, `正文标记提取-${bodySeq}-${checkSeq}`);
+      if (payload === null) {
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：S1 修订稿标记缺失", ["打回重写后 <!--issue-body-begin--> / <!--issue-body-end--> 仍缺失或不配对"], MODELS.compose);
+      }
+      extractSeq += 1;
+      gotC1 = await obtainFields(c1, c1Raw, [{ key: "done", kind: "bool" }], `正文-verdict提取-${bodySeq}-${checkSeq}`);
+      if (gotC1 === null) {
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：S1 修订稿的 verdict 无法解析", ["四层降级链走完仍拿不到 {done}"], MODELS.compose);
+      }
+      if (!softHintGiven) {
+        const n2 = countSoftLines(payload.text);
+        const r2 = softRange(issueType);
+        if (r2 !== null && (n2 < r2[0] || n2 > r2[1])) {
+          softHintGiven = true;
+          c1Raw = await c1.ask<string>(softHintAsk(n2));
+          const p3 = extractMarked(c1Raw, BODY_BEGIN, BODY_END);
+          if (p3.text.length > 0) payload = p3;
+        }
+      }
+      const writeRun2 = await world.run("gh", ["issue", "edit", issueRef, "-R", repo, "--body", payload.text]);
+      if (writeRun2.exitCode !== 0) {
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：S1 修订正文写入失败", [`gh issue edit --body 退出码 ${writeRun2.exitCode}`], MODELS.compose);
+      }
+      if (!(await postComment("【方案编制】正文修订（S1 打回后）", payload.outside === "" ? "（编制员未附改动说明）" : payload.outside, MODELS.compose, gotC1.json))) {
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：S1 修订评论发布失败", ["gh issue comment 退出码非 0"], MODELS.compose);
+      }
+    }
+    if (!(await moveToHead())) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", [`clarifying → 下一状态迁移被 gh 拒绝`], MODELS.compose);
+    }
+    if (transferTask) {
+      // 转办 task 三字段齐备（入口已程序校验）：免 S3–S6 直达 ready（协作规范 §7 档一）
+      report({ event: "ready", issue: issueNum, repo, via: "transfer-task" });
+      return {
+        conclusion: `${repo}#${issueRef} 是三字段齐备的转办 task，已按轻流程推进到 status:ready（免 S3–S6）。`,
+        issue: issueNum,
+        repo,
+        type: issueType,
+        from: entryStatus,
+        to: "ready",
+        rounds: 0,
+        steps,
+        transferTask: true,
+        verified: ["转办三字段程序校验（出处/改法/验收）", "S0 意图整理与独立核对", "S1 正文补全与要素清单核对"],
+        notCovered: ["S3–S6（转办 task 按协作规范 §7 档一豁免）"],
+      };
+    }
+  } else if (step === "S2") {
+    phase("按复现步骤实跑取证");
+    if (steps > STEP_CAP) return await capStop(MODELS.flash);
+    const pc = await precheck(currentLabel);
+    if (typeof pc === "string") return stopExternal(pc);
+    // 决定工作目录：干净检出优先；否则一次性浅克隆
+    let workDir = "";
+    let usedCheckout = false;
+    let madeClone = false;
+    if (checkout !== "") {
+      const cleanRun = await world.run("git", ["-C", checkout, "status", "--porcelain"]);
+      if (cleanRun.exitCode === 0 && cleanRun.stdout.trim() === "") {
+        workDir = checkout;
+        usedCheckout = true;
+      } else {
+        log("提供的检出不干净或不可用，改用一次性浅克隆");
+      }
+    }
+    if (workDir === "") {
+      const clonePath = `.scratch/issue-${issueRef}`;
+      const cloneRun = await world.run("git", ["clone", "--depth", "1", `https://github.com/${repo}.git`, clonePath]);
+      if (cloneRun.exitCode !== 0) {
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：无法获得代码做复现", [`git clone --depth 1 失败（退出码 ${cloneRun.exitCode}）`, `stderr 尾部：${cloneRun.stderr.slice(-300)}`], MODELS.flash);
+      }
+      workDir = clonePath;
+      madeClone = true;
+    }
+    const beforeK = await world.run("git", ["-C", workDir, "status", "--porcelain"]);
+    const beforeH = await world.run("git", ["-C", workDir, "status", "--porcelain", "--untracked-files=no"]);
+    // R1 复现（每个尝试全新；dirty 重试同理）
+    let reproduced = false;
+    let reproFields: Record<string, unknown> = {};
+    let reproBody = "";
+    let reproJson = "";
+    let accepted = false;
+    while (!accepted) {
+      reproSeq += 1;
+      const r1 = agent(`复现员-${reproSeq}`, { system: REPRO_SYSTEM, model: MODELS.flash });
+      const raw = await r1.ask<string>(reproAsk(workDir, usedCheckout));
+      extractSeq += 1;
+      const got = await obtainFields(r1, raw, [{ key: "reproduced", kind: "bool" }], `复现-verdict提取-${reproSeq}`);
+      if (got === null) {
+        if (madeClone) await world.run("rm", ["-rf", workDir]);
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：S2 复现的 verdict 无法解析", ["四层降级链走完仍拿不到 {reproduced}"], MODELS.flash);
+      }
+      const afterK = await world.run("git", ["-C", workDir, "status", "--porcelain"]);
+      const afterH = await world.run("git", ["-C", workDir, "status", "--porcelain", "--untracked-files=no"]);
+      const hOk = beforeH.exitCode === 0 && afterH.exitCode === 0 && afterH.stdout === beforeH.stdout;
+      const kOk = beforeK.exitCode === 0 && afterK.exitCode === 0 && afterK.stdout === beforeK.stdout;
+      if (!hOk) {
+        // 零代码改动不变量被破坏：阶段失败（被跟踪文件有差异，性质严重，不自动回滚）
+        const dirtyFiles = diffLinesOf(afterK.exitCode === 0 ? afterK.stdout : "");
+        if (madeClone) await world.run("rm", ["-rf", workDir]);
+        s2Fails += 1;
+        if (s2Fails >= HANDLER_FAIL_CAP) {
+          return await enterBlocked(
+            `S2 复现后工作目录出现被跟踪文件差异，累计 ${s2Fails} 次（同题 ${HANDLER_FAIL_CAP} 败护栏）`,
+            [`差异文件：${dirtyFiles}`, "零代码改动不变量被破坏；若发生在提供的一次性浅克隆里，克隆已删除"],
+            MODELS.flash,
+            currentLabel,
+          );
+        }
+        return await stopWithNotice(
+          "【情况说明】issue-to-ready 停止：S2 复现破坏了零代码改动不变量",
+          [
+            `复现前后 git status --porcelain --untracked-files=no 出现差异`,
+            `差异文件：${dirtyFiles}`,
+            usedCheckout ? "该目录是本机检出，程序按只读守卫不回滚，请人工核查" : "一次性浅克隆已删除",
+          ],
+          MODELS.flash,
+        );
+      }
+      if (!kOk) {
+        // 只读守卫差异（未跟踪文件变化）：重试一次，再犯即停
+        const dirtyFiles = diffLinesOf(afterK.stdout);
+        if (s2DirtyRetries < 1) {
+          s2DirtyRetries += 1;
+          log(`S2 工作目录出现未跟踪文件差异（${dirtyFiles}），按护栏重试一次`);
+          continue;
+        }
+        if (madeClone) await world.run("rm", ["-rf", workDir]);
+        return await stopWithNotice(
+          "【情况说明】issue-to-ready 停止：S2 工作目录前后不一致（重试后仍不干净）",
+          [`差异文件：${dirtyFiles}`, usedCheckout ? "该目录是本机检出，程序按只读守卫不回滚，请人工核查" : "一次性浅克隆已删除"],
+          MODELS.flash,
+        );
+      }
+      accepted = true;
+      reproduced = fieldBoolOr(got.fields, "reproduced", false);
+      reproFields = got.fields;
+      reproBody = got.body;
+      reproJson = got.json;
+    }
+    if (!(await postComment("【执行处置】复现实跑（S2）", reproBody, MODELS.flash, reproJson))) {
+      if (madeClone) await world.run("rm", ["-rf", workDir]);
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S2 复现报告评论发布失败", ["gh issue comment 退出码非 0"], MODELS.flash);
+    }
+    if (madeClone) await world.run("rm", ["-rf", workDir]);
+    if (reproduced) {
+      s2Fails = 0;
+      if (!(await moveToHead())) {
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", ["reproducing → proposal 迁移被 gh 拒绝"], MODELS.flash);
+      }
+    } else {
+      // 复现不了 ≠ 没有 bug：附差异退回 S1 补信息（协作规范 §4.4）
+      s2Fails += 1;
+      if (s2Fails >= HANDLER_FAIL_CAP) {
+        return await enterBlocked(
+          `S2 连续 ${s2Fails} 次复现失败（同题 ${HANDLER_FAIL_CAP} 败护栏）`,
+          ["复现报告见 issue 上最新【执行处置】复现实跑评论；差异与版本/环境/数据说明以它为准"],
+          MODELS.flash,
+          currentLabel,
+        );
+      }
+      lastReviewBody = "";
+      queue.unshift("S1");
+      s1GapsText = `S2 复现失败退回（第 ${s2Fails} 次）：复现步骤跑不通，差异明细见 issue 上最新【执行处置】复现实跑评论。请据此补全正文的复现步骤与环境信息（提报人原文块保持完整保留）。`;
+      if (!(await moveToHead())) {
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", ["reproducing → clarifying 迁移被 gh 拒绝"], MODELS.flash);
+      }
+    }
+  } else if (step === "S3") {
+    phase("编制施工方案");
+    if (steps > STEP_CAP) return await capStop(MODELS.plan);
+    const pc = await precheck(currentLabel);
+    if (typeof pc === "string") return stopExternal(pc);
+    const guardBefore = await snapshotCheckout();
+    planVersion += 1;
+    const raw = await persistentPlanner.ask<string>(planAsk());
+    extractSeq += 1;
+    const got = await obtainFields(persistentPlanner, raw, [
+      { key: "done", kind: "bool" },
+      { key: "splitNeeded", kind: "bool" },
+    ], `方案-verdict提取-${planVersion}`);
+    if (got === null) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案的 verdict 无法解析", ["四层降级链走完仍拿不到 {done, splitNeeded}"], MODELS.plan);
+    }
+    const splitNeeded = fieldBoolOr(got.fields, "splitNeeded", false);
+    const done = fieldBoolOr(got.fields, "done", false);
+    const guardAfter = await snapshotCheckout();
+    if (guardBefore !== null && guardAfter !== null && guardBefore !== guardAfter) {
+      return await stopWithNotice(
+        "【情况说明】issue-to-ready 停止：S3 期间检出被改动",
+        ["S3 方案编制前后 git status --porcelain 不一致（checkout 只读守卫）", `差异文件：${diffLinesOf(guardAfter)}`, "程序按只读守卫不回滚，请人工核查"],
+        MODELS.plan,
+      );
+    }
+    if (splitNeeded) {
+      // 一个 PR 做不完：停 + 留【情况说明】建议拆分，不自动拆（讨论 #126 §4 / 边界 F）
+      await postComment(
+        "【情况说明】issue-to-ready 停止：方案检出需拆分",
+        [got.body, "", "编制者判断该 issue 一个 PR 做不完。本 workflow 不自动拆分，请维护者决定拆分方式。"].join("\n"),
+        MODELS.plan,
+        null,
+      );
+      report({ event: "stopped", issue: issueNum, repo, reason: "S3 检出一个 PR 做不完，建议拆分" });
+      return {
+        conclusion: `${repo}#${issueRef} 的方案编制检出「一个 PR 做不完」，已在 issue 留【情况说明】建议拆分并停止（标签停在 status:${currentLabel}）。`,
+        issue: issueNum,
+        repo,
+        stopped: true,
+        reason: "S3 检出需拆分，不自动拆",
+        verified: verifiedLines(),
+        notCovered: notCoveredLines(),
+      };
+    }
+    if (!done) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案编制未完成", ["编制者回报 done=false（未产出可用方案），明细见其回答上下文"], MODELS.plan);
+    }
+    extractSeq += 1;
+    const payload = await obtainMarked(persistentPlanner, raw, PLAN_BEGIN, PLAN_END, `方案全文提取-${planVersion}`);
+    if (payload === null) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案全文标记缺失", ["<!--plan-begin--> / <!--plan-end--> 标记缺失或不配对，四层降级链走完仍提取不到"], MODELS.plan);
+    }
+    if (!(await postComment(`【方案编制】施工方案 v${planVersion}（S3）`, payload.text, MODELS.plan, got.json))) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案评论发布失败", ["gh issue comment 退出码非 0"], MODELS.plan);
+    }
+    if (!(await moveToHead())) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", ["proposal → proposal-review 迁移被 gh 拒绝"], MODELS.plan);
+    }
+  } else if (step === "S4") {
+    phase("评审方案");
+    if (steps > STEP_CAP) return await capStop(MODELS.compose);
+    const pc = await precheck(currentLabel);
+    if (typeof pc === "string") return stopExternal(pc);
+    reviewRound += 1;
+    if (reviewRound > REVIEW_CAP) {
+      return await enterBlocked(
+        `评审环已到兜底上限 ${REVIEW_CAP} 轮仍未收敛`,
+        [`本轮评审前计数仍不达标（评审轮次 ${reviewRound - 1}）`, "规范本身无轮次上限，workflow 按护栏停"],
+        MODELS.compose,
+        currentLabel,
+      );
+    }
+    log(`第 ${reviewRound} 轮方案评审`);
+    const guardBefore = await snapshotCheckout();
+    let reviewer = leadReviewer;
+    if (reviewRound >= 3) {
+      // 防锚定：第 3 轮起每轮换全新评审员终审
+      freshReviewSeq += 1;
+      reviewer = agent(`评审员-第${reviewRound}轮-${freshReviewSeq}`, { system: FRESH_REVIEWER_SYSTEM, model: MODELS.compose });
+    }
+    const raw = await reviewer.ask<string>(reviewAsk(reviewRound, reviewRound >= 3));
+    extractSeq += 1;
+    const got = await obtainFields(reviewer, raw, [
+      { key: "p0", kind: "int" },
+      { key: "p1", kind: "int" },
+    ], `评审-verdict提取-第${reviewRound}轮`);
+    if (got === null) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S4 评审的 verdict 无法解析", ["四层降级链走完仍拿不到 {p0, p1}"], MODELS.compose);
+    }
+    if (!(await postComment(`【方案审核】方案评审（第 ${reviewRound} 轮）`, got.body, MODELS.compose, got.json))) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S4 评审评论发布失败", ["gh issue comment 退出码非 0"], MODELS.compose);
+    }
+    const guardAfter = await snapshotCheckout();
+    if (guardBefore !== null && guardAfter !== null && guardBefore !== guardAfter) {
+      return await stopWithNotice(
+        "【情况说明】issue-to-ready 停止：S4 期间检出被改动",
+        ["S4 方案评审前后 git status --porcelain 不一致（checkout 只读守卫）", `差异文件：${diffLinesOf(guardAfter)}`, "程序按只读守卫不回滚，请人工核查"],
+        MODELS.compose,
+      );
+    }
+    const p0 = fieldIntOr(got.fields, "p0", -1);
+    const p1 = fieldIntOr(got.fields, "p1", -1);
+    lastP0 = p0;
+    lastP1 = p1;
+    lastReviewBody = got.body;
+    report({ event: "review-round", issue: issueNum, repo, round: reviewRound, p0, p1 });
+    if (p0 === 0 && p1 === 0) {
+      if (!(await moveToHead())) {
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", ["proposal-review → gate 迁移被 gh 拒绝"], MODELS.compose);
+      }
+    } else {
+      // 纯计数终止的对面：有 P0/P1 → S5 修订后必再审
+      queue.unshift("S5");
+      if (!(await moveToHead())) {
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", ["proposal-review → proposal-revising 迁移被 gh 拒绝"], MODELS.compose);
+      }
+    }
+  } else if (step === "S5") {
+    phase("按评审意见修订方案");
+    if (steps > STEP_CAP) return await capStop(MODELS.plan);
+    const pc = await precheck(currentLabel);
+    if (typeof pc === "string") return stopExternal(pc);
+    const guardBefore = await snapshotCheckout();
+    planVersion += 1;
+    const reviewText =
+      lastReviewBody !== ""
+        ? lastReviewBody
+        : `（本次运行内没有评审正文：请先用 gh issue view ${issueRef} -R ${repo} --json comments 读 issue 评论，以最新一条【方案审核】评论作为评审正文，再继续。）`;
+    const raw = await persistentPlanner.ask<string>(reviseAsk(reviewText));
+    extractSeq += 1;
+    const got = await obtainFields(persistentPlanner, raw, [{ key: "done", kind: "bool" }], `修订-verdict提取-${planVersion}`);
+    if (got === null) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 修订的 verdict 无法解析", ["四层降级链走完仍拿不到 {done}"], MODELS.plan);
+    }
+    if (!fieldBoolOr(got.fields, "done", false)) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 方案修订未完成", ["编制者回报 done=false（未产出修订稿）"], MODELS.plan);
+    }
+    extractSeq += 1;
+    const payload = await obtainMarked(persistentPlanner, raw, PLAN_BEGIN, PLAN_END, `修订全文提取-${planVersion}`);
+    if (payload === null) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 修订稿标记缺失", ["<!--plan-begin--> / <!--plan-end--> 标记缺失或不配对，四层降级链走完仍提取不到"], MODELS.plan);
+    }
+    const roundRef = reviewRound > 0 ? `（回应第 ${reviewRound} 轮评审）` : "（回应运行前的评审意见）";
+    if (!(await postComment(`【执行处置】方案修订 v${planVersion}${roundRef}`, payload.text, MODELS.plan, got.json))) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 修订评论发布失败", ["gh issue comment 退出码非 0"], MODELS.plan);
+    }
+    const guardAfter = await snapshotCheckout();
+    if (guardBefore !== null && guardAfter !== null && guardBefore !== guardAfter) {
+      return await stopWithNotice(
+        "【情况说明】issue-to-ready 停止：S5 期间检出被改动",
+        ["S5 方案修订前后 git status --porcelain 不一致（checkout 只读守卫；编制者应只读）", `差异文件：${diffLinesOf(guardAfter)}`, "程序按只读守卫不回滚，请人工核查"],
+        MODELS.plan,
+      );
+    }
+    // P1 必修必再审：修订后回 S4
+    queue.unshift("S4");
+    if (!(await moveToHead())) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", ["proposal-revising → proposal-review 迁移被 gh 拒绝"], MODELS.plan);
+    }
+  } else if (step === "S6") {
+    phase("gate 流程检查");
+    if (steps > STEP_CAP) return await capStop(MODELS.flash);
+    const pc = await precheck(currentLabel);
+    if (typeof pc === "string") return stopExternal(pc);
+    const guardBefore = await snapshotCheckout();
+    gateSeq += 1;
+    const g1 = agent(`流程检查员-${gateSeq}`, { system: GATE_SYSTEM, model: MODELS.flash });
+    const countsRef = lastP0 < 0 || lastP1 < 0
+      ? "本次运行内尚未跑评审环，请自行从 issue 评论核对评审终止情况与未闭合 P0/P1"
+      : `p0=${lastP0}、p1=${lastP1}`;
+    const raw = await g1.ask<string>(gateAsk(countsRef));
+    extractSeq += 1;
+    const accepted = await acceptGate(g1, raw, pc, issueType, `gate-verdict提取-${gateSeq}`);
+    if (accepted === null) {
+      return await stopWithNotice(
+        "【情况说明】issue-to-ready 停止：gate 结论未通过程序校验",
+        ["verdict 降级链走完、或明文结论与尾块不一致、或 pass 的 ✅ 引用经重试仍验证不存在"],
+        MODELS.flash,
+      );
+    }
+    if (!(await postComment("【流程检查】gate 流程检查（S6）", accepted.body, MODELS.flash, accepted.json))) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：gate 评论发布失败", ["gh issue comment 退出码非 0"], MODELS.flash);
+    }
+    const guardAfter = await snapshotCheckout();
+    if (guardBefore !== null && guardAfter !== null && guardBefore !== guardAfter) {
+      return await stopWithNotice(
+        "【情况说明】issue-to-ready 停止：S6 期间检出被改动",
+        ["gate 前后 git status --porcelain 不一致（checkout 只读守卫）", `差异文件：${diffLinesOf(guardAfter)}`, "程序按只读守卫不回滚，请人工核查"],
+        MODELS.flash,
+      );
+    }
+    if (accepted.kind === "invalid") {
+      // 不成立：只停止并上报，不关 issue、不改标签（维护者确认后处置）
+      report({ event: "gate-invalid", issue: issueNum, repo });
+      return {
+        conclusion: `${repo}#${issueRef} 的 gate 裁决为「不成立」：已停止并上报，不关 issue（标签停在 status:gate，由维护者确认后续）。`,
+        issue: issueNum,
+        repo,
+        stopped: true,
+        reason: "gate 裁决「不成立」，交维护者确认",
+        gateVerdict: accepted.json,
+        verified: [...verifiedLines(), "gate 明文结论与尾块一致性校验、✅ 引用存在性校验"],
+        notCovered: notCoveredLines(),
+      };
+    }
+    if (accepted.kind === "backTo") {
+      const target = accepted.target;
+      const prior = gateBackToCounts.get(target);
+      const count = prior === undefined ? 1 : prior + 1;
+      gateBackToCounts.set(target, count);
+      if (count >= GATE_BACKTO_CAP) {
+        return await enterBlocked(
+          `gate 对同一目标 status:${target} 第 ${count} 次回退（累计 ≥ ${GATE_BACKTO_CAP} 次护栏）`,
+          [`gate 裁决「补环节」指向 status:${target}`],
+          MODELS.flash,
+          currentLabel,
+        );
+      }
+      queue.length = 0;
+      for (const s of queueForTarget(target, isBug)) queue.push(s);
+      log(`gate 打回 status:${target}（第 ${count} 次），新队列 ${queue.join(" → ")}`);
+    }
+    if (!(await moveToHead())) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", [accepted.kind === "pass" ? "gate → ready 迁移被 gh 拒绝" : `gate → 回退目标迁移被 gh 拒绝`], MODELS.flash);
+    }
+    if (accepted.kind === "pass") {
+      report({ event: "ready", issue: issueNum, repo, via: "gate", rounds: reviewRound });
+      return {
+        conclusion: `${repo}#${issueRef} 已通过 gate，推进到 status:ready（入口 ${entryStatus}，评审 ${reviewRound} 轮，调度 ${steps} 步）。`,
+        issue: issueNum,
+        repo,
+        type: issueType,
+        from: entryStatus,
+        to: "ready",
+        rounds: reviewRound,
+        steps,
+        verified: [...verifiedLines(), "gate 三选一裁决经明文/尾块一致性校验与 ✅ 引用存在性校验"],
+        notCovered: notCoveredLines(),
+      };
+    }
+  }
+}
+
+// 队列空却没走到任何出口（不应发生的兜底；不发 issue 写操作，直接上报主会话）
+return {
+  conclusion: `${repo}#${issueRef} 调度队列耗尽但未达任何出口（不应发生；当前 status:${currentLabel}）。请把本次运行的完整记录反馈给 workflow 维护者。`,
+  issue: issueNum,
+  repo,
+  stopped: true,
+  reason: "调度队列耗尽但未达出口（不变量违背）",
+  attempts: attemptsSummary(),
+  verified: verifiedLines(),
+  notCovered: notCoveredLines(),
+};
