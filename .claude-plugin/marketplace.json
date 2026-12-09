@@ -14,6 +14,11 @@
       "name": "skill-forge",
       "source": "./plugins/skill-forge",
       "description": "在 code-factory 仓库新增、改写或校验 Agent Skill。当用户说\"把这个流程沉淀成技能\"\"加一个 skill\"\"每次都要重复这套操作\"\"技能好像没被触发\"\"改一下某个技能\"时使用。"
+    },
+    {
+      "name": "task-ready-scan",
+      "source": "./plugins/task-ready-scan",
+      "description": "扫描仓库里 open 的 task issue，判哪些真能开工、逐条核阻塞项是否完工、揪出挂错的状态标签。当用户说「扫一遍 task」「哪些能开工」「检查阻塞」「标签挂错了」「triage issue」时使用。"
     }
   ]
 }
