@@ -45,6 +45,7 @@ code-factory/
 | `skill-forge` | 新增 / 改写 / 校验技能：判断值不值得做、写 description 触发词、生成骨架 |
 | `commit-convention` | Conventional Commits + 中文描述，含 type 取值、示例、反例、拆分原则 |
 | `task-ready-scan` | 扫 open 的 task：判哪些真能开工、核阻塞项是否完工、查标签是否挂错（只读，不改标签） |
+| `issue-plan-review` | issue 方案分级评审（P0/P1/P2 + 裁决 + 逐条回应表）、复审与客观终止、S6 gate 流程检查 |
 
 新增技能后记得在这张表里加一行（`validate.mjs` 会对漏登记给警告）。
 
