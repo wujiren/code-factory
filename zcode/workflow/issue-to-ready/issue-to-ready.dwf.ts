@@ -75,11 +75,20 @@ const ENTRY_STATUSES: string[] = ["new", "clarifying", "reproducing", "proposal"
 const OLD_LABELS: string[] = ["needs-info", "needs-decision"];
 const GATE_TARGETS: string[] = ["clarifying", "reproducing", "proposal", "proposal-review"];
 
+// MODELS 是模型 id 字符串表：只用于评论署名的「模型：」一行。
 const MODELS = {
   plan: "account:bigmodel-individual-coding-plan/GLM-5.4$max",
   compose: "account:bigmodel-individual-coding-plan/GLM-5.4$high",
   flash: "account:bigmodel-individual-coding-plan/GLM-5.3-Flash$high",
   extract: "account:bigmodel-individual-coding-plan/GLM-5.3-Flash$low",
+};
+// MREF 是 agent() 用的模型引用表。契约要求 persona.model 是「模型 id 字面量或 model()
+// 产生的 ModelRef」，间接引用只认 model() 表（patterns.md #13）；两张表的 id 必须同步。
+const MREF = {
+  plan: model("account:bigmodel-individual-coding-plan/GLM-5.4$max"),
+  compose: model("account:bigmodel-individual-coding-plan/GLM-5.4$high"),
+  flash: model("account:bigmodel-individual-coding-plan/GLM-5.3-Flash$high"),
+  extract: model("account:bigmodel-individual-coding-plan/GLM-5.3-Flash$low"),
 };
 
 const REVIEW_CAP = 5;
@@ -362,7 +371,7 @@ async function obtainFields(
     }
   }
   // 第 3 层：Flash$low 只提取不重判
-  const extractor = agent(extractorName, { system: EXTRACT_SYSTEM, model: MODELS.extract });
+  const extractor = agent(extractorName, { system: EXTRACT_SYSTEM, model: MREF.extract });
   const extRaw = await extractor.ask<string>(
     [
       "只做提取，不做判断。从下面这段回答原文中提取字段：" + need.map((n) => n.key).join("、") + "。",
@@ -446,7 +455,7 @@ async function obtainMarked(
   const m2 = extractMarked(retryRaw, begin, end);
   if (m2.text.length > 0) return m2;
   // 第 3 层：Flash$low 原样抄写（只提取不重判）
-  const extractor = agent(extractorName, { system: MARKER_EXTRACT_SYSTEM, model: MODELS.extract });
+  const extractor = agent(extractorName, { system: MARKER_EXTRACT_SYSTEM, model: MREF.extract });
   const extRaw = await extractor.ask<string>(
     [
       `下面这段原文里应当有一段被 ${begin} 与 ${end} 两个标记包裹的内容。请把「从 ${begin} 开始到 ${end} 结束」的整个片段（含两个标记本身）原样完整重抄一遍，不增删改任何字符。`,
@@ -696,8 +705,8 @@ const MARKER_EXTRACT_SYSTEM = [
 // 持久 subagent：仅两处刻意保留上下文（discussion #126 §6）
 // - P1：S3 编制 = S5 修订同人（修订要记得当初取舍）
 // - V1：评审环前两轮同一评审员（评级标尺一致）；第 3 轮起换全新评审员
-const persistentPlanner = agent("方案编制者", { system: PLANNER_SYSTEM, model: MODELS.plan });
-const leadReviewer = agent("方案评审员", { system: LEAD_REVIEWER_SYSTEM, model: MODELS.compose });
+const persistentPlanner = agent("方案编制者", { system: PLANNER_SYSTEM, model: MREF.plan });
+const leadReviewer = agent("方案评审员", { system: LEAD_REVIEWER_SYSTEM, model: MREF.compose });
 
 // ────────────────────────── ask 文本构造 ──────────────────────────
 function intentAsk(): string {
@@ -1250,7 +1259,7 @@ while (queue.length > 0) {
     if (typeof pc === "string") return stopExternal(pc);
     // A1 意图整理（全新）
     intentSeq += 1;
-    const a1 = agent(`意图整理员-${intentSeq}`, { system: INTENT_SYSTEM, model: MODELS.flash });
+    const a1 = agent(`意图整理员-${intentSeq}`, { system: INTENT_SYSTEM, model: MREF.flash });
     const a1Raw = await a1.ask<string>(intentAsk());
     extractSeq += 1;
     const got1 = await obtainFields(a1, a1Raw, [
@@ -1265,7 +1274,7 @@ while (queue.length > 0) {
     }
     // A0 独立核对（全新上下文，防自证）
     intentCheckSeq += 1;
-    const a0 = agent(`意图核对员-${intentCheckSeq}`, { system: INTENT_CHECK_SYSTEM, model: MODELS.flash });
+    const a0 = agent(`意图核对员-${intentCheckSeq}`, { system: INTENT_CHECK_SYSTEM, model: MREF.flash });
     const a0Raw = await a0.ask<string>(intentCheckAsk(pc.body, got1.body));
     extractSeq += 1;
     const got2 = await obtainFields(a0, a0Raw, [{ key: "consistent", kind: "bool" }], `意图核对-verdict提取-${intentCheckSeq}`);
@@ -1291,7 +1300,7 @@ while (queue.length > 0) {
     if (typeof pc === "string") return stopExternal(pc);
     // C1 正文编制（同一轮打回共用一个编制员上下文；跨轮进入则为全新）
     bodySeq += 1;
-    const c1 = agent(`正文编制员-${bodySeq}`, { system: BODY_WRITER_SYSTEM, model: MODELS.compose });
+    const c1 = agent(`正文编制员-${bodySeq}`, { system: BODY_WRITER_SYSTEM, model: MREF.compose });
     let c1Raw = await c1.ask<string>(bodyWriteAsk(s1GapsText));
     extractSeq += 1;
     let payload = await obtainMarked(c1, c1Raw, BODY_BEGIN, BODY_END, `正文标记提取-${bodySeq}-a`);
@@ -1333,7 +1342,7 @@ while (queue.length > 0) {
     // C2 要素清单核对（每轮全新，只看新正文）
     for (let round1 = 0; ; round1 += 1) {
       checkSeq += 1;
-      const c2 = agent(`要素清单核对员-${checkSeq}`, { system: CHECKLIST_SYSTEM, model: MODELS.compose });
+      const c2 = agent(`要素清单核对员-${checkSeq}`, { system: CHECKLIST_SYSTEM, model: MREF.compose });
       const c2Raw = await c2.ask<string>(checklistAsk(payload.text, issueType));
       extractSeq += 1;
       const gotC2 = await obtainFields(c2, c2Raw, [{ key: "missing", kind: "strlist" }], `要素核对-verdict提取-${checkSeq}`);
@@ -1449,7 +1458,7 @@ while (queue.length > 0) {
     let accepted = false;
     while (!accepted) {
       reproSeq += 1;
-      const r1 = agent(`复现员-${reproSeq}`, { system: REPRO_SYSTEM, model: MODELS.flash });
+      const r1 = agent(`复现员-${reproSeq}`, { system: REPRO_SYSTEM, model: MREF.flash });
       const raw = await r1.ask<string>(reproAsk(workDir, usedCheckout));
       extractSeq += 1;
       const got = await obtainFields(r1, raw, [{ key: "reproduced", kind: "bool" }], `复现-verdict提取-${reproSeq}`);
@@ -1637,7 +1646,7 @@ while (queue.length > 0) {
     if (reviewRound >= 3) {
       // 防锚定：第 3 轮起每轮换全新评审员终审
       freshReviewSeq += 1;
-      reviewer = agent(`评审员-第${reviewRound}轮-${freshReviewSeq}`, { system: FRESH_REVIEWER_SYSTEM, model: MODELS.compose });
+      reviewer = agent(`评审员-第${reviewRound}轮-${freshReviewSeq}`, { system: FRESH_REVIEWER_SYSTEM, model: MREF.compose });
     }
     const raw = await reviewer.ask<string>(reviewAsk(reviewRound, reviewRound >= 3));
     extractSeq += 1;
@@ -1725,7 +1734,7 @@ while (queue.length > 0) {
     if (typeof pc === "string") return stopExternal(pc);
     const guardBefore = await snapshotCheckout();
     gateSeq += 1;
-    const g1 = agent(`流程检查员-${gateSeq}`, { system: GATE_SYSTEM, model: MODELS.flash });
+    const g1 = agent(`流程检查员-${gateSeq}`, { system: GATE_SYSTEM, model: MREF.flash });
     const countsRef = lastP0 < 0 || lastP1 < 0
       ? "本次运行内尚未跑评审环，请自行从 issue 评论核对评审终止情况与未闭合 P0/P1"
       : `p0=${lastP0}、p1=${lastP1}`;
