@@ -47,6 +47,7 @@ code-factory/
 | `commit-convention` | Conventional Commits + 中文描述，含 type 取值、示例、反例、拆分原则 |
 | `task-ready-scan` | 扫 open 的 task：判哪些真能开工、核阻塞项是否完工、查标签是否挂错（只读，不改标签） |
 | `issue-plan` | 为 issue 编制方案并在评审后修订（S3 / S5）：问清验收口径、逐条核实事实、定边界、写【方案编制】评论、发布前自审 |
+| `issue-plan-review` | issue 方案分级评审（P0/P1/P2 + 裁决 + 逐条回应表）、复审与客观终止、S6 gate 流程检查 |
 
 新增技能后记得在这张表里加一行（`validate.mjs` 会对漏登记给警告）。
 
