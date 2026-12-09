@@ -19,7 +19,7 @@
 | --- | --- | --- | --- |
 | `repo` | string | 是 | 目标仓库，形如 `owner/name` |
 | `issue` | number | 是 | 目标 issue 编号 |
-| `checkout` | string | 否 | 本机该仓库的检出路径。提供后 S2 复现（检出须干净）与 S3/S4/S6 读代码使用它——**全程只读**，阶段前后脚本做 `git status --porcelain` 守卫；未提供则 S2 用一次性浅克隆（`.scratch/issue-<N>/`，用后删除），读代码用 `gh api` 读远端 |
+| `checkout` | string | 否 | 本机该仓库的检出路径。提供后 S2 复现（检出须干净）与 S3/S4/S5/S6 读代码使用它——**全程只读**，阶段前后脚本做 `git status --porcelain` 守卫；未提供则 S2 用一次性浅克隆（`.scratch/issue-<N>/`，用后删除），读代码用 `gh api` 读远端。**入口即校验**：检出必须干净，且 HEAD 必须是已推送的提交——HEAD 等于远端 `main` 时署名基线写 `main@<前 8 位>`，HEAD 在其他已推送分支上时写 `<分支名>@<前 8 位>`；不干净或未推送则停在入口并说明（协作规范 §6 基线规则） |
 
 ## 怎么运行
 
@@ -73,6 +73,8 @@ task/chore/docs: 同 feature
 
 上下文模型（黑板架构）：issue 是节点唯一共享介质；程序只注入点对点最小载荷——S1 编制者拿 S0 的 gaps（及 S2 复现差异）、S5 拿整篇评审正文、gate 拿最近一轮评审的 p0/p1 计数；其余材料各节点自己从 issue 只读读取。规则（§4.2 要素表、§5 锚点、§8 清单）不抄进 prompt，由 subagent 开工前读仓库现行 `AGENTS.md` 与 `docs/实现手册/collaboration/协作规范.md`（有 checkout 读本地，否则 `gh api` 读远端）；脚本只硬编码路由表与标签集合。
 
+行数软提示（S1）的程序触发区间做了有意的放宽：bug 5–12 行、feature 12–60 行、task/chore/docs 1–10 行（去掉提报人原文折叠块后计）——结构化章节与原文保留会增加行数；ask 里引用的仍是 §4.2 原文标尺（bug 5–10 行 / feature 半页–一页 / task 1–3 行），软提示每轮至多一次。
+
 刻意保留上下文仅两处：P1（S3 编制＝S5 修订同人，修订记得当初取舍）、V1（评审环前两轮同一评审员，评级标尺一致）。
 
 ## verdict 协议与降级链
@@ -106,7 +108,7 @@ task/chore/docs: 同 feature
 | S6 gate | 【流程检查】（明文结论＋尾块冗余副本，程序做一致性校验） |
 | 停点 / blocked / 拆分建议 | 【情况说明】 |
 
-每条评论末尾署名行：`AI-Agent: ZCode（issue-to-ready workflow）｜模型：<该节点模型名>｜基线：main@<hash 前 8 位>`（hash 由脚本 `gh api repos/<repo>/commits/main` 取得）。
+每条评论末尾署名行（§6 三件套齐备）：`AI-Agent: ZCode（issue-to-ready workflow）｜模型：<该节点模型名>｜基线：<main@hash 前 8 位 或 分支名@hash 前 8 位>｜证据出处：见本评论正文（判断节点只读取证，程序原样发布）`。基线优先取远端 `main`（`gh api repos/<repo>/commits/main`）；提供 checkout 时取该检出已推送的 HEAD（见参数表），署名与证据来源一致。
 
 ## 护栏（全部程序判定，阈值在脚本控制流里）
 
@@ -120,7 +122,8 @@ task/chore/docs: 同 feature
 | gate 质量 | pass 的每项 ✅ 必须附正文位置引用且程序验证引用真实存在（重试一次后仍不存在即停）；明文结论与尾块做一致性校验 | 停＋上报 |
 | S2 零代码改动 | 复现前后 `git status --porcelain --untracked-files=no` 必须逐字节相同；另外 checkout 只读守卫比对完整 `--porcelain`（未跟踪差异允许重试一次） | 阶段失败：重试一次后停＋上报，程序不回滚 |
 | S2 复现安全 | 红线写进 prompt：零代码改动、只读数据、本地服务只听回环、返回前终止自己启动的进程并列出（PID、端口）；R1 严格按正文步骤执行，跑不通如实 `reproduced:false`，不得即兴换路 | 违反即阶段失败 |
-| checkout 只读守卫 | S2/S3/S4/S6 阶段前后比对 `git -C <checkout> status --porcelain`，有差异即阶段失败并在回报里列差异文件 | 停＋上报 |
+| checkout 只读守卫 | S2/S3/S4/S5/S6 阶段前后比对 `git -C <checkout> status --porcelain`，有差异即阶段失败并在回报里列差异文件 | 停＋上报 |
+| 命令 rejection 兜底 | 所有命令经 runCmd 执行，超时 / spawn 失败 / 输出超 16MiB 的 rejection 被合成失败结果 | 走既有停点路径：能留言时发【情况说明】（哪一步、哪条命令、什么原因），结构化 return |
 | 写权限 | 只动 issue（评论/标签/正文）；subagent 的 prompt 一律禁止 gh 写命令、禁止改任何文件 | 脚本不提供文件写路径 |
 
 **停点约定**：入口校验不通过、外部改动标签、gate「不成立」——不在 issue 留言（前者可能已有别人在做，后者 gate 评论本身就是留痕），只停止并上报；其余内部停点（降级链走尽、步数超限、检出被改动、写入失败）都会留【情况说明】。gate「不成立」只停止上报，**不关 issue**（标签停在 `status:gate`，由维护者确认后处置）。
@@ -137,4 +140,4 @@ task/chore/docs: 同 feature
 
 | 版本 | 日期 | 说明 |
 | --- | --- | --- |
-| v0.1 | 2026-12-10 | 首版。完成静态自检（tsc 严格模式对照 §16.2 facade 零错误；§16.3 逐条自查通过；迁移边逐条对照协作规范 §4.1）。**未经 workflow 编译器编译，未实跑验证。** |
+| v0.1 | 2026-12-10 | 首版＋静态评审修订（PR #4 独立评审：P1×5 全修；P2 修 8 条、不修 3 条并在 PR 逐条回应表注明理由）。静态自检方法（入库备查）：把 dynamic-workflows SKILL.md §16.2 的 facade（facade-dts 标记之间）存为临时 `.d.ts`，脚本体（去掉元数据块）包进 `async function __wf() { … }`，跑 `tsc --noEmit --strict --target es2022 --lib es2022` 须零错误；另做 §16.3 逐条自查与 §4.1 迁移边逐条核对、`node scripts/validate.mjs`。**未经 workflow 编译器编译，未实跑验证。** |

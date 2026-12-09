@@ -125,6 +125,17 @@ interface GateAccepted {
   body: string;
   json: string;
 }
+// P1-1：world.run 的 rejection（超时 / spawn 失败 / 输出超 16MiB）必须被接住，
+// 否则 run 以 errored 收场且 issue 上没有留痕。runCmd 把 rejection 合成为
+// exitCode=-1 的失败结果，让既有的「exitCode≠0 → stopWithNotice / enterBlocked」
+// 路径统一收场：能留言时在 issue 发【情况说明】（哪一步、哪条命令、什么原因）。
+interface CmdOutcome {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  rejected: boolean;
+  cmd: string;
+}
 
 // ────────────────────────── 运行期状态 ──────────────────────────
 let baseline = "main@未知";
@@ -138,6 +149,7 @@ let s1Fails = 0;
 let s2Fails = 0;
 let s2DirtyRetries = 0;
 let s1GapsText = "";
+let lastCmdFailure = "";
 let intentSeq = 0;
 let intentCheckSeq = 0;
 let bodySeq = 0;
@@ -455,8 +467,21 @@ async function obtainMarked(
 }
 
 // ────────────────────────── world 侧工具 ──────────────────────────
+// P1-1：所有命令统一经 runCmd 执行；rejection 被合成 exitCode=-1 的失败结果，
+// 由调用方既有的非零退出码路径收场（stopWithNotice / enterBlocked / 结构化 return）。
+async function runCmd(step: string, cmd: string, argv: string[]): Promise<CmdOutcome> {
+  try {
+    const r = await world.run(cmd, argv);
+    return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr, rejected: false, cmd };
+  } catch (e) {
+    const reason = `${step}：world.run(${cmd}, …) 被拒（超时 / spawn 失败 / 输出超限）——${String(e)}`;
+    lastCmdFailure = reason;
+    log(`world.run 被拒：${reason}`);
+    return { exitCode: -1, stdout: "", stderr: reason, rejected: true, cmd };
+  }
+}
 async function fetchIssue(): Promise<IssueData | null> {
-  const r = await world.run("gh", ["issue", "view", issueRef, "-R", repo, "--json", "number,title,state,labels,body,comments"]);
+  const r = await runCmd("读取 issue", "gh", ["issue", "view", issueRef, "-R", repo, "--json", "number,title,state,labels,body,comments"]);
   if (r.exitCode !== 0) return null;
   return parseIssueView(r.stdout);
 }
@@ -466,13 +491,15 @@ async function postComment(titleLine: string, bodyText: string, modelId: string,
     "",
     bodyText,
     "",
-    `AI-Agent: ZCode（issue-to-ready workflow）｜模型：${modelId}｜基线：${baseline}`,
+    // P2-10：补齐 §6 三件套的「证据出处」位——本 workflow 的评论正文由判断节点
+    // 只读取证后产出、程序原样发布，证据即评论正文本身。
+    `AI-Agent: ZCode（issue-to-ready workflow）｜模型：${modelId}｜基线：${baseline}｜证据出处：见本评论正文（判断节点只读取证，程序原样发布）`,
   ];
   if (tailJson !== null) lines.push("", "<!--verdict", tailJson, "-->");
   const text = lines.join("\n");
-  const r = await world.run("gh", ["issue", "comment", issueRef, "-R", repo, "--body", text]);
+  const r = await runCmd("发布 issue 评论", "gh", ["issue", "comment", issueRef, "-R", repo, "--body", text]);
   if (r.exitCode !== 0) {
-    log(`评论发布失败（gh 退出码 ${r.exitCode}）：${r.stderr.slice(-500)}`);
+    log(`评论发布失败（gh 退出码 ${r.exitCode}${r.rejected ? "，world.run 被拒" : ""}）：${r.stderr.slice(-500)}`);
     return false;
   }
   return true;
@@ -480,12 +507,12 @@ async function postComment(titleLine: string, bodyText: string, modelId: string,
 async function moveStatus(fromStatus: string, toStatus: string): Promise<boolean> {
   const argv: string[] = ["issue", "edit", issueRef, "-R", repo, "--add-label", `status:${toStatus}`];
   if (fromStatus !== "" && fromStatus !== toStatus) argv.push("--remove-label", `status:${fromStatus}`);
-  const r = await world.run("gh", argv);
+  const r = await runCmd("迁移状态标签", "gh", argv);
   return r.exitCode === 0;
 }
 async function snapshotCheckout(): Promise<string | null> {
   if (checkout === "") return null;
-  const r = await world.run("git", ["-C", checkout, "status", "--porcelain"]);
+  const r = await runCmd("checkout 只读守卫快照", "git", ["-C", checkout, "status", "--porcelain"]);
   if (r.exitCode !== 0) return null;
   return r.stdout;
 }
@@ -531,6 +558,10 @@ function statusOfStep(s: Step): string {
   return "gate";
 }
 function buildQueue(status: string, isBug: boolean, transfer: boolean): Step[] {
+  // P1-2：转办 task 只在 new/clarifying 走轻流程队列；中间状态切入的由入口直通 ready，不进循环
+  if (transfer) {
+    return status === "new" ? ["S0", "S1"] : status === "clarifying" ? ["S1"] : [];
+  }
   const review: Step[] = ["S4", "S6"];
   const plan: Step[] = transfer ? [] : ["S3", "S4", "S6"];
   const repro: Step[] = isBug && !transfer ? ["S2", "S3", "S4", "S6"] : plan;
@@ -674,7 +705,8 @@ function intentCheckAsk(originalBody: string, summaryBody: string): string {
     summaryBody,
     "",
     "判定标准：摘要里每一句意图表述都能在原文找到依据；原文里影响下游开工的关键信息没有被丢掉。",
-    "回答结构：先给比对说明（哪里一致、哪里有出入），最末尾原样输出尾块：",
+    "回答第一行必须是裁决行：意图一致（成立）或 意图有出入（不成立，P0——意图不清不开工，按协作规范 §5 动作语义挡下游）。",
+    "回答结构：裁决行之后先给比对说明（哪里一致、哪里有出入），最末尾原样输出尾块：",
     "<!--verdict",
     '{"consistent": <true|false>}',
     "-->",
@@ -727,7 +759,8 @@ function checklistAsk(newBody: string, issueType: string): string {
     `1. 先读现行规则，取协作规范 §4.2 中 ${issueType} 对应行的必要要素：${rulesReadHint()}`,
     "2. 逐项给出 ✅/❌ 与正文位置；❌ 写清缺什么。原文里标「待补」的要素算缺失。",
     "3. 提报人原文折叠块不算要素正文，只算保留的原始材料。",
-    "回答结构：先给逐项核对说明，最末尾原样输出尾块：",
+    "回答第一行必须是裁决行：要素齐备（成立）或 要素不齐备（不成立，P0——缺必要要素即挡下游开工，按协作规范 §5 动作语义必修再审）。",
+    "回答结构：裁决行之后先给逐项核对说明，missing 里每条以「P0：」开头，最末尾原样输出尾块：",
     "<!--verdict",
     '{"missing": ["<缺失要素及一句话说明>", "..."]}',
     "-->",
@@ -843,6 +876,11 @@ function gateRetryAsk(problem: string, badRefs: string[]): string {
     "保持固定输出格式与尾块（字段不变）。",
   ].join("\n");
 }
+// P2-2：可调常量（GATE_TARGETS 等枚举）不进 ask 文本（§13）——改枚举时不冲掉
+// 这条重问 ask 及其下游缓存，只说「合法回退目标状态」。
+function gateEnumProblem(v: string, bt: string): string {
+  return `verdict 尾块取值不合法（verdict=${v}，backTo=${bt === "" ? "（缺）" : bt}；backTo 必须是合法回退目标状态之一，且 reproducing 只用于 bug）。`;
+}
 
 // ────────────────────────── gate 结果的程序校验 ──────────────────────────
 function gatePlainVerdict(body: string): string {
@@ -852,19 +890,34 @@ function gatePlainVerdict(body: string): string {
 function checkGateRefs(body: string, issueBody: string, comments: IssueCommentData[]): string[] {
   const bad: string[] = [];
   for (const line of body.split("\n")) {
-    if (!line.includes("✅")) continue;
-    let ref = "";
-    const matches = line.match(/（([^）]+)）/g);
-    if (matches !== null && matches.length > 0) {
-      const last = matches[matches.length - 1];
-      ref = last.slice(1, -1);
+    const tick = line.indexOf("✅");
+    if (tick === -1) continue;
+    // P2-4：兼容全角/半角括号；优先取 ✅ 之后（离它最近的那段）括号引用，没有则取行内最后一个；
+    // 引用允许带尾随标点（归一化比对时同时尝试原样与去标点两个形态）。
+    const parens: { ref: string; index: number }[] = [];
+    const re = /[（(]([^（）()]+)[）)]/g;
+    let mm = re.exec(line);
+    while (mm !== null) {
+      parens.push({ ref: mm[1], index: mm.index });
+      mm = re.exec(line);
     }
-    if (ref.trim() === "") {
+    if (parens.length === 0) {
       bad.push(line.trim());
       continue;
     }
-    const inBody = includesNorm(issueBody, ref);
-    const inComments = comments.some((c) => includesNorm(c.body, ref) || (c.url !== "" && c.url.includes(ref.trim())));
+    let chosen = parens[parens.length - 1];
+    for (const cand of parens) {
+      if (cand.index > tick) chosen = cand;
+    }
+    const refRaw = chosen.ref.trim();
+    const refTrimmed = refRaw.replace(/[。，、；,.;;!！?？]+$/, "").trim();
+    const inBody = includesNorm(issueBody, refRaw) || (refTrimmed !== "" && includesNorm(issueBody, refTrimmed));
+    const inComments = comments.some(
+      (c) =>
+        includesNorm(c.body, refRaw) ||
+        (refTrimmed !== "" && includesNorm(c.body, refTrimmed)) ||
+        (c.url !== "" && (c.url.includes(refRaw) || c.url.includes(refTrimmed))),
+    );
     if (!inBody && !inComments) bad.push(line.trim());
   }
   return bad;
@@ -891,13 +944,14 @@ async function acceptGate(
       (v === "pass" && plain === "可施工") ||
       (v === "backTo" && plain === "补环节") ||
       (v === "invalid" && plain === "不成立");
-    const badRefs = v === "pass" ? checkGateRefs(got.body, issue.body, issue.comments) : [];
-    if (enumOk && consistent && (v !== "pass" || badRefs.length === 0)) {
+    // P1-4：凡带 ✅ 项的裁决都做引用校验——backTo 同样可能由假 ✅ 驱动（#126 §4 护栏不限于 pass）
+    const badRefs = checkGateRefs(got.body, issue.body, issue.comments);
+    if (enumOk && consistent && badRefs.length === 0) {
       return { kind: v as GateAccepted["kind"], target: bt, body: got.body, json: got.json };
     }
     if (attempt === 0) {
       const problem = !enumOk
-        ? `verdict 尾块取值不合法（verdict=${v}，backTo=${bt === "" ? "（缺）" : bt}；backTo 只能是 ${GATE_TARGETS.join("/")}，且 reproducing 只用于 bug）。`
+        ? gateEnumProblem(v, bt)
         : !consistent
           ? `明文结论（${plain === "" ? "没有读到【流程检查】结论行" : plain}）与尾块（verdict=${v}）不一致。`
           : `有 ${badRefs.length} 处 ✅ 的位置引用在正文与评论里找不到。`;
@@ -1000,16 +1054,10 @@ if (first === null) {
     issue: issueNum,
     repo,
     stopped: true,
-    reason: "gh issue view 失败或返回不可解析（编号不存在、无权限，或它是 PR/Discussion）",
+    reason: `gh issue view 失败或返回不可解析（编号不存在、无权限，或它是 PR/Discussion）${lastCmdFailure === "" ? "" : `；最近一次命令异常：${lastCmdFailure}`}`,
     verified: [],
     notCovered: ["全部——入口即失败"],
   };
-}
-const baseRun = await world.run("gh", ["api", `repos/${repo}/commits/main`, "--jq", ".sha"]);
-if (baseRun.exitCode === 0 && baseRun.stdout.trim() !== "") {
-  baseline = `main@${baseRun.stdout.trim().slice(0, 8)}`;
-} else {
-  log("基线 hash 获取失败，署名将记 main@未知");
 }
 
 const entryStatus = statusOf(first.labels);
@@ -1023,6 +1071,10 @@ if (OLD_LABELS.some((l) => first.labels.includes(l))) {
   entryProblems.push("带存量旧标签 needs-info / needs-decision（建议映射：needs-info≈S0/S1，needs-decision≈方案已成待拍板；由维护者分诊，脚本不自动换）");
 }
 if (entryStatus === "") entryProblems.push("缺少 status:* 标签");
+else if (entryStatus === "reproducing" && issueType !== "bug") {
+  // P1-2：type × status 交叉校验——reproducing 是 bug 专属（协作规范 §4.1 / §4.4）
+  entryProblems.push(`组合非法：status:reproducing 是 bug 专属（协作规范 §4.1/§4.4），type:${issueType} 不能处于 reproducing`);
+}
 if (entryStatus === "in-progress") entryProblems.push("已是 status:in-progress（已有人在做，接手判定见协作规范 §10）");
 if (entryStatus === "blocked") entryProblems.push("已是 status:blocked（解除是外部事件，workflow 不代决）");
 if (entryStatus === "ready") {
@@ -1041,6 +1093,42 @@ if (entryStatus === "ready") {
     notCovered: notCoveredLines(),
   };
 }
+
+// P1-5：基线与 checkout 校验——署名基线必须能事后检出、复现取证环境（协作规范 §6）
+const baseRun = await runCmd("取远端 main 基线", "gh", ["api", `repos/${repo}/commits/main`, "--jq", ".sha"]);
+const mainShort = baseRun.exitCode === 0 && baseRun.stdout.trim() !== "" ? baseRun.stdout.trim().slice(0, 8) : "";
+if (checkout !== "") {
+  const coStatus = await runCmd("checkout 基线校验", "git", ["-C", checkout, "status", "--porcelain"]);
+  if (coStatus.exitCode !== 0) {
+    entryProblems.push(`checkout 不可用：git -C ${checkout} status 失败（${coStatus.stderr.slice(-200)}）`);
+  } else if (coStatus.stdout.trim() !== "") {
+    entryProblems.push(`checkout 不干净（存在未提交/未跟踪改动）：${diffLinesOf(coStatus.stdout)}——请先清理，或改用一次性浅克隆（不传 checkout）`);
+  } else {
+    const headRun = await runCmd("checkout 基线校验", "git", ["-C", checkout, "rev-parse", "HEAD"]);
+    const branchRun = await runCmd("checkout 基线校验", "git", ["-C", checkout, "rev-parse", "--abbrev-ref", "HEAD"]);
+    const headFull = headRun.exitCode === 0 ? headRun.stdout.trim() : "";
+    const branchName = branchRun.exitCode === 0 ? branchRun.stdout.trim() : "";
+    if (headFull === "") {
+      entryProblems.push(`checkout 无法读出 HEAD：${headRun.stderr.slice(-200)}`);
+    } else {
+      const pushedRun = await runCmd("checkout 基线校验", "git", ["-C", checkout, "branch", "-r", "--contains", headFull]);
+      if (pushedRun.exitCode !== 0 || pushedRun.stdout.trim() === "") {
+        entryProblems.push(`checkout HEAD（${headFull.slice(0, 8)}）未推送或无法判定已推送——署名基线必须能被事后检出（协作规范 §6）`);
+      } else if (mainShort !== "" && headFull.slice(0, 8) === mainShort) {
+        baseline = `main@${headFull.slice(0, 8)}`;
+      } else if (branchName !== "" && branchName !== "HEAD") {
+        baseline = `${branchName}@${headFull.slice(0, 8)}`;
+      } else {
+        entryProblems.push(`checkout HEAD 游离（detached）且不等于远端 main${mainShort === "" ? "（远端 main 基线也取不到）" : `（远端 main=${mainShort}）`}，无法给出分支名基线`);
+      }
+    }
+  }
+} else if (mainShort !== "") {
+  baseline = `main@${mainShort}`;
+} else {
+  entryProblems.push("远端 main 基线取不到（gh api 失败）且未提供 checkout——署名无法满足基线规则（协作规范 §6）");
+}
+
 if (entryProblems.length > 0 || !ENTRY_STATUSES.includes(entryStatus)) {
   const reason =
     entryProblems.length > 0
@@ -1061,6 +1149,42 @@ if (entryProblems.length > 0 || !ENTRY_STATUSES.includes(entryStatus)) {
 }
 
 const transferTask = issueType === "task" && hasTransferFields(first.body);
+if (transferTask && entryStatus !== "new" && entryStatus !== "clarifying") {
+  // P1-2：转办 task 从中间状态切入——照 §7 档一的字面执行：三字段齐备即免方案环节
+  // 直达 ready（切入状态在 proposal 及之后，S0/S1 已在其前完成），不报「不变量违背」。
+  log(`转办 task 从 status:${entryStatus} 切入：按 §7 档一直达 ready（免 S3–S6）`);
+  const notePosted = await postComment(
+    "【执行处置】转办 task 直达 ready（协作规范 §7 档一）",
+    [
+      `入口程序校验：本 issue 为 task 且正文含齐备的三字段（出处链接 / 改法 / 验收口径），切入时已处于 status:${entryStatus}。`,
+      "按协作规范 §7 档一：转办 task 无方案编制与审核环节，三字段齐备即可直达 ready。故免 S3–S6 直接打 ready；三字段原文见 issue 正文。",
+    ].join("\n"),
+    MODELS.flash,
+    null,
+  );
+  if (!notePosted) {
+    return await stopWithNotice("【情况说明】issue-to-ready 停止：转办 task 直达说明评论发布失败", ["gh issue comment 退出码非 0 或 world.run 被拒"], MODELS.flash);
+  }
+  const moved = await moveStatus(entryStatus, "ready");
+  if (!moved) {
+    return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", [`status:${entryStatus} → status:ready 迁移被 gh 拒绝（status 标签可能不存在）`], MODELS.flash);
+  }
+  log(`${repo}#${issueRef}：status:${entryStatus} → status:ready（转办 task §7 档一）`);
+  report({ event: "ready", issue: issueNum, repo, via: "transfer-task", from: entryStatus });
+  return {
+    conclusion: `${repo}#${issueRef} 是三字段齐备的转办 task，从 status:${entryStatus} 切入，按 §7 档一免 S3–S6 直达 status:ready。`,
+    issue: issueNum,
+    repo,
+    type: issueType,
+    from: entryStatus,
+    to: "ready",
+    rounds: 0,
+    steps,
+    transferTask: true,
+    verified: ["转办三字段程序校验（出处/改法/验收）", "入口 type×status 交叉校验", "checkout 基线校验（如提供）"],
+    notCovered: ["S3–S6（转办 task 按协作规范 §7 档一豁免）"],
+  };
+}
 if (transferTask) log("检出转办 task：出处/改法/验收 三字段齐备，将免 S3–S6 直达 ready（协作规范 §7 档一）");
 
 let currentLabel = entryStatus;
@@ -1178,9 +1302,9 @@ while (queue.length > 0) {
         }
       }
     }
-    const writeRun = await world.run("gh", ["issue", "edit", issueRef, "-R", repo, "--body", payload.text]);
+    const writeRun = await runCmd("写入 issue 正文", "gh", ["issue", "edit", issueRef, "-R", repo, "--body", payload.text]);
     if (writeRun.exitCode !== 0) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S1 新正文写入失败", [`gh issue edit --body 退出码 ${writeRun.exitCode}`, `stderr 尾部：${writeRun.stderr.slice(-300)}`], MODELS.compose);
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S1 新正文写入失败", [`gh issue edit --body 失败（退出码 ${writeRun.exitCode}${writeRun.rejected ? "，world.run 被拒（超时/spawn 失败/输出超限）" : ""}）`, `stderr 尾部：${writeRun.stderr.slice(-300)}`], MODELS.compose);
     }
     if (!(await postComment("【方案编制】正文结构化重写（S1）", payload.outside === "" ? "（编制员未附改动说明）" : payload.outside, MODELS.compose, gotC1.json))) {
       return await stopWithNotice("【情况说明】issue-to-ready 停止：S1 正文说明评论发布失败", ["gh issue comment 退出码非 0"], MODELS.compose);
@@ -1207,7 +1331,7 @@ while (queue.length > 0) {
       if (s1Fails >= HANDLER_FAIL_CAP) {
         return await enterBlocked(
           `S1 要素清单连续 ${s1Fails} 轮核对未通过（同题 ${HANDLER_FAIL_CAP} 败护栏）`,
-          ["缺失要素：", ...missing.map((m) => `  - ${m}`)],
+          ["缺失要素：", ...missing.map((m) => `  - ${m}`), "回退点：issue 上最新一条【方案审核】要素清单核对评论（缺失清单）——按它补齐正文后重跑"],
           MODELS.compose,
           currentLabel,
         );
@@ -1234,9 +1358,9 @@ while (queue.length > 0) {
           if (p3.text.length > 0) payload = p3;
         }
       }
-      const writeRun2 = await world.run("gh", ["issue", "edit", issueRef, "-R", repo, "--body", payload.text]);
+      const writeRun2 = await runCmd("写入 issue 正文", "gh", ["issue", "edit", issueRef, "-R", repo, "--body", payload.text]);
       if (writeRun2.exitCode !== 0) {
-        return await stopWithNotice("【情况说明】issue-to-ready 停止：S1 修订正文写入失败", [`gh issue edit --body 退出码 ${writeRun2.exitCode}`], MODELS.compose);
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：S1 修订正文写入失败", [`gh issue edit --body 失败（退出码 ${writeRun2.exitCode}${writeRun2.rejected ? "，world.run 被拒（超时/spawn 失败/输出超限）" : ""}）`, `stderr 尾部：${writeRun2.stderr.slice(-300)}`], MODELS.compose);
       }
       if (!(await postComment("【方案编制】正文修订（S1 打回后）", payload.outside === "" ? "（编制员未附改动说明）" : payload.outside, MODELS.compose, gotC1.json))) {
         return await stopWithNotice("【情况说明】issue-to-ready 停止：S1 修订评论发布失败", ["gh issue comment 退出码非 0"], MODELS.compose);
@@ -1272,7 +1396,7 @@ while (queue.length > 0) {
     let usedCheckout = false;
     let madeClone = false;
     if (checkout !== "") {
-      const cleanRun = await world.run("git", ["-C", checkout, "status", "--porcelain"]);
+      const cleanRun = await runCmd("S2 检出清洁检查", "git", ["-C", checkout, "status", "--porcelain"]);
       if (cleanRun.exitCode === 0 && cleanRun.stdout.trim() === "") {
         workDir = checkout;
         usedCheckout = true;
@@ -1282,18 +1406,23 @@ while (queue.length > 0) {
     }
     if (workDir === "") {
       const clonePath = `.scratch/issue-${issueRef}`;
-      const cloneRun = await world.run("git", ["clone", "--depth", "1", `https://github.com/${repo}.git`, clonePath]);
+      // P2-5：先清掉上次运行可能残留的脚本自有目录，避免 clone 反复失败（路径固定、归本脚本所有）
+      await runCmd("清理临时克隆残留", "rm", ["-rf", clonePath]);
+      const cloneRun = await runCmd("S2 浅克隆", "git", ["clone", "--depth", "1", `https://github.com/${repo}.git`, clonePath]);
       if (cloneRun.exitCode !== 0) {
-        return await stopWithNotice("【情况说明】issue-to-ready 停止：无法获得代码做复现", [`git clone --depth 1 失败（退出码 ${cloneRun.exitCode}）`, `stderr 尾部：${cloneRun.stderr.slice(-300)}`], MODELS.flash);
+        return await stopWithNotice(
+          "【情况说明】issue-to-ready 停止：无法获得代码做复现",
+          [`git clone --depth 1 失败（退出码 ${cloneRun.exitCode}${cloneRun.rejected ? "，world.run 被拒（超时/spawn 失败/输出超限）" : ""}）`, `stderr 尾部：${cloneRun.stderr.slice(-300)}`],
+          MODELS.flash,
+        );
       }
       workDir = clonePath;
       madeClone = true;
     }
-    const beforeK = await world.run("git", ["-C", workDir, "status", "--porcelain"]);
-    const beforeH = await world.run("git", ["-C", workDir, "status", "--porcelain", "--untracked-files=no"]);
+    const beforeK = await runCmd("S2 前后守卫快照", "git", ["-C", workDir, "status", "--porcelain"]);
+    const beforeH = await runCmd("S2 前后守卫快照", "git", ["-C", workDir, "status", "--porcelain", "--untracked-files=no"]);
     // R1 复现（每个尝试全新；dirty 重试同理）
     let reproduced = false;
-    let reproFields: Record<string, unknown> = {};
     let reproBody = "";
     let reproJson = "";
     let accepted = false;
@@ -1304,22 +1433,28 @@ while (queue.length > 0) {
       extractSeq += 1;
       const got = await obtainFields(r1, raw, [{ key: "reproduced", kind: "bool" }], `复现-verdict提取-${reproSeq}`);
       if (got === null) {
-        if (madeClone) await world.run("rm", ["-rf", workDir]);
+        if (madeClone) await runCmd("清理临时克隆", "rm", ["-rf", workDir]);
         return await stopWithNotice("【情况说明】issue-to-ready 停止：S2 复现的 verdict 无法解析", ["四层降级链走完仍拿不到 {reproduced}"], MODELS.flash);
       }
-      const afterK = await world.run("git", ["-C", workDir, "status", "--porcelain"]);
-      const afterH = await world.run("git", ["-C", workDir, "status", "--porcelain", "--untracked-files=no"]);
+      const afterK = await runCmd("S2 前后守卫快照", "git", ["-C", workDir, "status", "--porcelain"]);
+      const afterH = await runCmd("S2 前后守卫快照", "git", ["-C", workDir, "status", "--porcelain", "--untracked-files=no"]);
       const hOk = beforeH.exitCode === 0 && afterH.exitCode === 0 && afterH.stdout === beforeH.stdout;
       const kOk = beforeK.exitCode === 0 && afterK.exitCode === 0 && afterK.stdout === beforeK.stdout;
       if (!hOk) {
         // 零代码改动不变量被破坏：阶段失败（被跟踪文件有差异，性质严重，不自动回滚）
         const dirtyFiles = diffLinesOf(afterK.exitCode === 0 ? afterK.stdout : "");
-        if (madeClone) await world.run("rm", ["-rf", workDir]);
+        // P2-9：停前先把本次复现报告发出来，维护者人工核查才有证据（含进程清单与清理结果）
+        await postComment(`【执行处置】复现实跑（S2·第 ${reproSeq} 次尝试）`, got.body, MODELS.flash, got.json);
+        if (madeClone) await runCmd("清理临时克隆", "rm", ["-rf", workDir]);
         s2Fails += 1;
         if (s2Fails >= HANDLER_FAIL_CAP) {
           return await enterBlocked(
             `S2 复现后工作目录出现被跟踪文件差异，累计 ${s2Fails} 次（同题 ${HANDLER_FAIL_CAP} 败护栏）`,
-            [`差异文件：${dirtyFiles}`, "零代码改动不变量被破坏；若发生在提供的一次性浅克隆里，克隆已删除"],
+            [
+              `差异文件：${dirtyFiles}`,
+              "零代码改动不变量被破坏；若发生在提供的一次性浅克隆里，克隆已删除",
+              "回退点：恢复工作目录干净（以上差异文件清单）后重跑；复现报告见 issue 上【执行处置】复现实跑评论",
+            ],
             MODELS.flash,
             currentLabel,
           );
@@ -1327,9 +1462,11 @@ while (queue.length > 0) {
         return await stopWithNotice(
           "【情况说明】issue-to-ready 停止：S2 复现破坏了零代码改动不变量",
           [
-            `复现前后 git status --porcelain --untracked-files=no 出现差异`,
+            "复现前后 git status --porcelain --untracked-files=no 出现差异",
             `差异文件：${dirtyFiles}`,
             usedCheckout ? "该目录是本机检出，程序按只读守卫不回滚，请人工核查" : "一次性浅克隆已删除",
+            "复现报告已先行发出（见上一条【执行处置】复现实跑评论），含进程清单与清理结果",
+            "回退点：恢复工作目录干净（以上差异文件清单）后重跑",
           ],
           MODELS.flash,
         );
@@ -1337,29 +1474,35 @@ while (queue.length > 0) {
       if (!kOk) {
         // 只读守卫差异（未跟踪文件变化）：重试一次，再犯即停
         const dirtyFiles = diffLinesOf(afterK.stdout);
+        // P2-9：本尝试的复现报告先发出来留痕
+        await postComment(`【执行处置】复现实跑（S2·第 ${reproSeq} 次尝试）`, got.body, MODELS.flash, got.json);
         if (s2DirtyRetries < 1) {
           s2DirtyRetries += 1;
           log(`S2 工作目录出现未跟踪文件差异（${dirtyFiles}），按护栏重试一次`);
           continue;
         }
-        if (madeClone) await world.run("rm", ["-rf", workDir]);
+        if (madeClone) await runCmd("清理临时克隆", "rm", ["-rf", workDir]);
         return await stopWithNotice(
           "【情况说明】issue-to-ready 停止：S2 工作目录前后不一致（重试后仍不干净）",
-          [`差异文件：${dirtyFiles}`, usedCheckout ? "该目录是本机检出，程序按只读守卫不回滚，请人工核查" : "一次性浅克隆已删除"],
+          [
+            `差异文件：${dirtyFiles}`,
+            usedCheckout ? "该目录是本机检出，程序按只读守卫不回滚，请人工核查" : "一次性浅克隆已删除",
+            "复现报告已先行发出（见上一条【执行处置】复现实跑评论），含进程清单与清理结果",
+            "回退点：恢复工作目录干净（以上差异文件清单）后重跑",
+          ],
           MODELS.flash,
         );
       }
       accepted = true;
       reproduced = fieldBoolOr(got.fields, "reproduced", false);
-      reproFields = got.fields;
       reproBody = got.body;
       reproJson = got.json;
     }
     if (!(await postComment("【执行处置】复现实跑（S2）", reproBody, MODELS.flash, reproJson))) {
-      if (madeClone) await world.run("rm", ["-rf", workDir]);
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S2 复现报告评论发布失败", ["gh issue comment 退出码非 0"], MODELS.flash);
+      if (madeClone) await runCmd("清理临时克隆", "rm", ["-rf", workDir]);
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S2 复现报告评论发布失败", ["gh issue comment 退出码非 0 或 world.run 被拒"], MODELS.flash);
     }
-    if (madeClone) await world.run("rm", ["-rf", workDir]);
+    if (madeClone) await runCmd("清理临时克隆", "rm", ["-rf", workDir]);
     if (reproduced) {
       s2Fails = 0;
       if (!(await moveToHead())) {
@@ -1371,7 +1514,7 @@ while (queue.length > 0) {
       if (s2Fails >= HANDLER_FAIL_CAP) {
         return await enterBlocked(
           `S2 连续 ${s2Fails} 次复现失败（同题 ${HANDLER_FAIL_CAP} 败护栏）`,
-          ["复现报告见 issue 上最新【执行处置】复现实跑评论；差异与版本/环境/数据说明以它为准"],
+          ["复现报告见 issue 上最新【执行处置】复现实跑评论；差异与版本/环境/数据说明以它为准", "回退点：issue 上最新一条【执行处置】复现实跑评论——按它补全复现步骤与环境信息后重跑"],
           MODELS.flash,
           currentLabel,
         );
@@ -1410,20 +1553,31 @@ while (queue.length > 0) {
       );
     }
     if (splitNeeded) {
-      // 一个 PR 做不完：停 + 留【情况说明】建议拆分，不自动拆（讨论 #126 §4 / 边界 F）
-      await postComment(
-        "【情况说明】issue-to-ready 停止：方案检出需拆分",
-        [got.body, "", "编制者判断该 issue 一个 PR 做不完。本 workflow 不自动拆分，请维护者决定拆分方式。"].join("\n"),
+      // P1-3：一个 PR 做不完 → 打 status:blocked + 留【情况说明】建议拆分，不自动拆
+      //（AGENTS 工作流第 6 条、协作规范 §4.4：父 issue 打 blocked 等拍板；§4.1 blocked 语义含「等拍板」）
+      const notePosted = await postComment(
+        "【情况说明】issue-to-ready：方案检出需拆分，建议拆分",
+        [
+          got.body,
+          "",
+          "编制者判断该 issue 一个 PR 做不完。本 workflow 不自动拆分；已按规范打 status:blocked（等拍板）。维护者拍板拆分方式（子 task / 正式 issue）并落实拆分后，本 issue 解除 blocked。",
+          "回退点：本条【情况说明】（拆分拍板后按它推进）。",
+        ].join("\n"),
         MODELS.plan,
         null,
       );
-      report({ event: "stopped", issue: issueNum, repo, reason: "S3 检出一个 PR 做不完，建议拆分" });
+      if (!notePosted) log("拆分建议评论发布失败");
+      const moved = await moveStatus(currentLabel, "blocked");
+      if (!moved) log(`打 status:blocked 失败（当前 status:${currentLabel}），请人工处理`);
+      else log(`${repo}#${issueRef}：status:${currentLabel} → status:blocked（拆分等拍板）`);
+      report({ event: "blocked", issue: issueNum, repo, reason: "S3 检出一个 PR 做不完，建议拆分" });
       return {
-        conclusion: `${repo}#${issueRef} 的方案编制检出「一个 PR 做不完」，已在 issue 留【情况说明】建议拆分并停止（标签停在 status:${currentLabel}）。`,
+        conclusion: `${repo}#${issueRef} 的方案编制检出「一个 PR 做不完」：已发【情况说明】建议拆分并打 status:blocked（不自动拆，等维护者拍板）。`,
         issue: issueNum,
         repo,
-        stopped: true,
-        reason: "S3 检出需拆分，不自动拆",
+        finalStatus: "blocked",
+        reason: "S3 检出需拆分（不自动拆），等维护者拍板",
+        attempts: attemptsSummary(),
         verified: verifiedLines(),
         notCovered: notCoveredLines(),
       };
@@ -1451,7 +1605,7 @@ while (queue.length > 0) {
     if (reviewRound > REVIEW_CAP) {
       return await enterBlocked(
         `评审环已到兜底上限 ${REVIEW_CAP} 轮仍未收敛`,
-        [`本轮评审前计数仍不达标（评审轮次 ${reviewRound - 1}）`, "规范本身无轮次上限，workflow 按护栏停"],
+        [`本轮评审前计数仍不达标（评审轮次 ${reviewRound - 1}）`, "规范本身无轮次上限，workflow 按护栏停", "回退点：issue 上最新一条【方案审核】方案评审评论（末轮意见）"],
         MODELS.compose,
         currentLabel,
       );
@@ -1597,7 +1751,7 @@ while (queue.length > 0) {
       if (count >= GATE_BACKTO_CAP) {
         return await enterBlocked(
           `gate 对同一目标 status:${target} 第 ${count} 次回退（累计 ≥ ${GATE_BACKTO_CAP} 次护栏）`,
-          [`gate 裁决「补环节」指向 status:${target}`],
+          [`gate 裁决「补环节」指向 status:${target}`, "回退点：issue 上最新一条【流程检查】gate 流程检查评论（其清单与欠账列明缺项）"],
           MODELS.flash,
           currentLabel,
         );
