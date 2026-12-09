@@ -1,0 +1,66 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: 技能规范校验
+        run: node scripts/validate.mjs
+
+  manifest-sync:
+    name: manifest-sync
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: 重建市场清单
+        run: node scripts/build-marketplace.mjs
+      - name: 校验生成物已提交
+        run: |
+          changed="$(git status --porcelain -- .claude-plugin plugins)"
+          if [ -n "$changed" ]; then
+            echo "::error::生成物与仓库不一致，请本地运行 node scripts/build-marketplace.mjs 后一并提交"
+            echo "$changed"
+            git --no-pager diff --stat -- .claude-plugin plugins
+            exit 1
+          fi
+          echo "生成物已同步"
+
+  shell-check:
+    name: shell-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 shellcheck
+        run: command -v shellcheck >/dev/null || sudo apt-get install -y shellcheck
+      - name: 语法检查
+        run: |
+          shopt -s nullglob
+          files=(install.sh skills/*/scripts/*.sh)
+          printf '检查 %d 个脚本\n' "${#files[@]}"
+          for f in "${files[@]}"; do
+            bash -n "$f" && echo "  ok $f"
+          done
+      - name: shellcheck
+        run: |
+          shopt -s nullglob
+          shellcheck --severity=error --shell=bash install.sh skills/*/scripts/*.sh
