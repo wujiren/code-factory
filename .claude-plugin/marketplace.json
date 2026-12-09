@@ -1,0 +1,19 @@
+{
+  "name": "code-factory",
+  "description": "个人 Agent 技能工厂：一个仓库维护所有自用技能",
+  "owner": {
+    "name": "code-factory"
+  },
+  "plugins": [
+    {
+      "name": "commit-convention",
+      "source": "./plugins/commit-convention",
+      "description": "按 Conventional Commits 生成中文提交信息，type 限 feat/fix/docs/test/refactor/chore，格式 type(scope): 做了什么——为什么。当用户要求写 commit message、整理提交历史、拆分提交或检查提交信息格式时使用。"
+    },
+    {
+      "name": "skill-forge",
+      "source": "./plugins/skill-forge",
+      "description": "在 code-factory 仓库新增、改写或校验 Agent Skill。当用户说\"把这个流程沉淀成技能\"\"加一个 skill\"\"每次都要重复这套操作\"\"技能好像没被触发\"\"改一下某个技能\"时使用。"
+    }
+  ]
+}
