@@ -27,7 +27,7 @@ node zcode/workflow/issue-to-ready/selftest/gen.mjs
 
 ## 覆盖哪些函数
 
-`gen.mjs` 里的 `NAMES` 名单（接口 / 常量 / 纯函数）。名单与样例的对应关系，12 组（v0.5 起）：
+`gen.mjs` 里的 `NAMES` 名单（接口 / 常量 / 纯函数）。名单与样例的对应关系，13 组（v0.5 复核补丁起）：
 
 | 组 | 函数 | 样例要点 |
 | --- | --- | --- |
@@ -42,7 +42,8 @@ node zcode/workflow/issue-to-ready/selftest/gen.mjs
 | 9 | `readStringArray`、`fieldBoolOr`、`fieldIntOr`、`fieldStrOr` | null / 非数组 / 混类型 / 缺键的兜底值 |
 | 10 | `checklistPlainVerdict`、`checklistConsistent`、`routeChecklistVerdict`、`splitChecklistNotes`、`stripVerdictBlocks` | **事故样例**（v0.2 误判 blocked）：首行「要素齐备（成立）」+ `elementsComplete=true` + 只有 `unfixableNotes` → 一致且路由 pass，不得 blocked；首行与尾块不一致 → 重问；真缺 → blocked |
 | 11 | `checklistConsistent`、`stripTrailingAgentFooter`、`stripLeadingLabelLine`、`commentIdOfUrl`、`commentUrlOfOutput`、`splitRerunRef`、`intentReviseAsk` | **事故样例**（v0.4 P1-1 矛盾尾块）：`elementsComplete=true` 且 notes 含「必要要素：」前缀 → 必须判不一致；#121/#120 实跑的真实无前缀 notes 对照仍一致；真缺形态（false + 前缀）一致且走 blocked。另：末尾 AI-Agent 署名行（含 --- 与连续多行）剥离、正文中间提及不剥；方案正文首行重复标签行剥离；评论 id / 链接提取；重跑注入检出（拆分通报 + 对应方案评论在场才注入，方案评论在通报后不注入）；重整 ask 注入原文与核对意见 |
-| 12 | `checkGateRefs`、`refSegmentHits`、`ticksOutsideChecklist`、`gateRetryAsk`、`parseEnvEntries`、`externalDataRoots`、`parseLandingTable`、`landingTableProblems`、`dataRootsAskBlock`、`reproRetryAsk`、`latestPlanComment`、`planPendingDecisionFromComment`、`maxPatternNumber` | **事故样例**（v0.5，第 4 次尝试的 P0/P1）：P1-1 复合引用拆段匹配（#120 留底真句两种形态要命中：正文节名＋评论 id；负样例：拼「协作规范 §5」引文的段命不中）、嵌套括号章节名（「验收口径（红转绿）」）、行中 ✅ 不按清单行校验、清单外 ✅ 被点名（实跑记录行的「属实」记号）、重问写明拆段规则并禁回显格式说明。P0-1 `.env` 解析（注释/引号/相对路径）、外部数据根判定（检出外＋已存在才入列、授权前缀命中）、落点表解析与校验（缺行、未授权连用进 unauthorizedHits、授权模式原值合规、沙箱缺阳性对照点名——假复现防线）、ask 注入块（沙箱路径与阳性对照；解析不了如实写）、落点重问。P1-3 pendingDecision 回填兜底（尾块字段优先；无字段文本判定——#120 真句 true、不挡施工 false、连节都没有 null 保守）。P2-3 续号取既有最大号 |
+| 12 | `checkGateRefs`、`refSegmentHits`、`ticksOutsideChecklist`、`gateRetryAsk`、`parseEnvEntries`、`externalDataRoots`、`parseLandingTable`、`landingTableProblems`、`dataRootsAskBlock`、`reproRetryAsk`、`latestPlanComment`、`planPendingDecisionFromComment`、`maxPatternNumber` | **事故样例**（v0.5，第 4 次尝试的 P0/P1）：P1-1 复合引用拆段匹配（#120 留底真句两种形态要命中：正文节名＋评论 id；负样例：拼「协作规范 §5」引文的段命不中）、嵌套括号章节名（「验收口径（红转绿）」）、行中 ✅ 不按清单行校验、清单外 ✅ 被点名（实跑记录行的「属实」记号）、重问写明拆段规则并禁回显格式说明。P0-1 `.env` 解析（注释/引号/相对路径）、外部数据根判定（检出外才入列、授权前缀命中；复核补丁起判定对 realpath 结果做、不存在的路径也入列）、落点表解析与校验（缺行、未授权连用进 unauthorizedHits、授权模式原值合规、沙箱缺阳性对照点名——假复现防线）、ask 注入块（沙箱路径与阳性对照；解析不了如实写）、落点重问。P1-3 pendingDecision 回填兜底（尾块字段优先；无字段文本判定——#120 真句 true、不挡施工 false、连节都没有 null 保守）。P2-3 续号取既有最大号 |
+| 13 | `stripInlineComment`、`parseEnvReadResult`、`looksLikePathValue`、`envPathCandidate`、`normalizePosixPath`、`externalDataRoots`、`landingTableProblems`、`safeSandboxRmArg`、`SANDBOX_MAX_BYTES`、`dataRootsAskBlock`、`REPRO_SYSTEM` | **复核补丁样例**（v0.5 复核补丁，PR #8 评论 7591042015 的 4 处缺口）：缺口 3——`export ` 前缀与行内注释纳入解析（引号内 # 与紧贴值的 # 属于值本身，非 `export` 前缀不剥）；相对路径与经符号链接指到检出外的判定（realpath 结果以数据形式喂给纯函数，样例不做 IO——检出内符号链接判到检出外、`../` 穿越不误判检出内）；不存在的路径也算外部根（`exists=false`，落点表照样要求有行）；读取 `.env` 三种走向（`{ok,text}`＝正常、`ENOENT/ENOTDIR`＝不存在不设防、`EACCES` 等与非 JSON 输出＝读错→S2 拒绝起服复现）。缺口 1——沙箱路径安全删除判定（只删系统临时目录下带 `i2r-sandbox-` 前缀的一级路径；路径/tmpRoot 尾斜杠归一；非临时目录、无前缀、嵌套、等于临时目录本身、空前缀后缀一律拒绝）。缺口 2——`SANDBOX_MAX_BYTES`＝1 GiB，ask 块与 `REPRO_SYSTEM` 写明「沙箱里只能放拷贝、禁硬链接/符号链接充当可写库、超上限如实报 reproduced=false」 |
 
 ## 怎么加样例
 
