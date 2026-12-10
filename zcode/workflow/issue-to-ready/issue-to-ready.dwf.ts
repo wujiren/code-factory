@@ -282,7 +282,8 @@ function parseIssueView(stdout: string): IssueData | null {
   const b = o["body"];
   return {
     title: typeof t === "string" ? t : "",
-    state: typeof s === "string" ? s : "",
+    // gh issue view --json 的 state 是大写（OPEN / CLOSED），统一归一成小写再比较
+    state: typeof s === "string" ? s.toLowerCase() : "",
     body: typeof b === "string" ? b : "",
     labels,
     comments,
@@ -365,7 +366,8 @@ async function obtainFields(
   if (t2.json !== null) {
     const f2 = tryParseFields(t2.json);
     if (f2 !== null && fieldsValid(f2, need)) {
-      return { fields: f2, body: t2.body, json: JSON.stringify(f2), extracted: false };
+      // 正文用第一轮的完整论述：重问那条通常只有尾块，直接拿它发评论会丢掉分析
+      return { fields: f2, body: t1.body !== "" ? t1.body : t2.body, json: JSON.stringify(f2), extracted: false };
     }
   }
   // 第 3 层：Flash$low 只提取不重判
