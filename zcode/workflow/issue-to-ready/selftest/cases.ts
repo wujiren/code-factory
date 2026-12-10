@@ -226,26 +226,44 @@ eq("v04/评论链接取不到返回空串", commentUrlOfOutput(""), "");
 const reviseAskText = intentReviseAsk("提报原文X", "核对意见Y");
 isTrue("v04/P2-1 重整ask注入原文与核对意见", reviseAskText.includes("提报原文X") && reviseAskText.includes("核对意见Y"), "重整 ask 应带提报原文与核对评论正文");
 isTrue("v04/P2-1 重整ask要求输出尾块", reviseAskText.includes("<!--verdict") && reviseAskText.includes("intentClear") && reviseAskText.includes("gaps"), "重整产出仍是 {intentClear, gaps} 协议");
-// P2-2：重跑注入的检出（拆分型情况说明 + 它对应的方案评论）
+// P2-2：重跑注入的检出（拆分型情况说明 + 它对应的方案评论）。v0.6（P2-2）起注入条件放宽：
+// 非拆分场景的重编（issue 上存在【方案编制】方案评论）同样注入既有方案指针与拍板记录——
+// 旧「无拆分通报不注入」「方案评论在通报之后不注入」的期望随之翻转（不再从零重写）。
 const splitComments11: IssueCommentData[] = [
   { body: "【方案编制】施工方案 v1（S3）\n方案全文", url: "https://github.com/wujiren/essay-product/issues/121#issuecomment-7575177668" },
   { body: "【情况说明】issue-to-ready：方案检出需拆分，建议拆分\n……", url: "https://github.com/wujiren/essay-product/issues/121#issuecomment-7575177669" },
 ];
-const rerunRef11 = splitRerunRef(splitComments11);
+const rerunRef11 = planRerunRef(splitComments11);
 isTrue(
   "v04/P2-2 重跑注入：拆分通报+对应方案评论在场",
   rerunRef11.includes("7575177668") && rerunRef11.includes("拍板记录优先于旧方案") && rerunRef11.includes("不要从零重写"),
   "注入文本应带方案评论 id、拍板优先级与不重写要求",
 );
-eq("v04/P2-2 无拆分通报不注入", splitRerunRef([{ body: "【方案编制】施工方案 v1（S3）", url: "https://github.com/x/y/issues/1#issuecomment-1" }]), "");
-eq("v04/P2-2 无对应方案评论不注入", splitRerunRef([{ body: "【情况说明】issue-to-ready：方案检出需拆分", url: "https://github.com/x/y/issues/1#issuecomment-2" }]), "");
-eq(
-  "v04/P2-2 方案评论在拆分通报之后不注入",
-  splitRerunRef([
-    { body: "【情况说明】issue-to-ready：方案检出需拆分", url: "https://github.com/x/y/issues/1#issuecomment-2" },
-    { body: "【方案编制】施工方案 v2（S3）", url: "https://github.com/x/y/issues/1#issuecomment-3" },
-  ]),
-  "",
+const rerunRef11b = planRerunRef([{ body: "【方案编制】施工方案 v1（S3）", url: "https://github.com/x/y/issues/1#issuecomment-1" }]);
+isTrue(
+  "v06/P2-2 非拆分重编注入既有方案（不再按首次编制从零重写）",
+  rerunRef11b.includes("issuecomment-1") && rerunRef11b.includes("拍板记录优先于旧方案") && rerunRef11b.includes("重编原因"),
+  "issue 上有方案评论时重编必须注入指针",
+);
+eq("v04/P2-2 无方案评论不注入（真·首次编制）", planRerunRef([{ body: "【方案审核】方案评审（第 1 轮）", url: "https://github.com/x/y/issues/1#issuecomment-9" }]), "");
+eq("v04/P2-2 拆分通报但无对应方案评论不注入", planRerunRef([{ body: "【情况说明】issue-to-ready：方案检出需拆分", url: "https://github.com/x/y/issues/1#issuecomment-2" }]), "");
+const rerunRef11c = planRerunRef([
+  { body: "【情况说明】issue-to-ready：方案检出需拆分", url: "https://github.com/x/y/issues/1#issuecomment-2" },
+  { body: "【方案编制】施工方案 v2（S3）", url: "https://github.com/x/y/issues/1#issuecomment-3" },
+]);
+isTrue(
+  "v06/P2-2 方案评论在拆分通报之后也注入（取最新方案评论）",
+  rerunRef11c.includes("issuecomment-3"),
+  "通报前无方案评论时回退非拆分路径，注入最新方案评论",
+);
+const rerunRef11d = planRerunRef([
+  { body: "【方案编制】施工方案 v1（S3）\n全文", url: "https://github.com/x/y/issues/1#issuecomment-5" },
+  { body: "【拍板记录】✅ 拍板（2026-12-10）：选 A。后续动作。", url: "https://github.com/x/y/issues/1#issuecomment-6" },
+]);
+isTrue(
+  "v06/P2-2 非拆分重编注入带上拍板记录链接",
+  rerunRef11d.includes("issuecomment-5") && rerunRef11d.includes("issuecomment-6"),
+  "拍板记录在案时注入文本带拍板链接",
 );
 
 // ────────────────────────── 第 12 组：v0.5（P0-1 数据根守卫 / P1-1 引用口径与清单外✅ / P1-3 拍板回填 / P2-3 续号） ──────────────────────────
@@ -655,6 +673,260 @@ eq(
   realStatusLabel({ ok: false, from: "proposal", to: "proposal-review", failedStep: "确认", stderrTail: "", labels: ["type:bug"], labelsRead: true }),
   "没有 status 标签（读回为空）",
 );
+
+// ────────────────────────── 第 15 组：v0.6 拍板闭合（时序守卫 + 评审对照自洽）／队列形态／迁移补救 ──────────────────────────
+// 事故样例（#120 反事实链路，第 5 次尝试独立检查 P1-1）：v0.5 只查「存在【拍板记录】」就放行，
+// 写着「900 过泛跳过」的方案（与维护者拍板直接冲突）可一路走到 ready。v0.6 加时序守卫与
+// decisionsChecked 自洽校验两道闸。
+// 时序守卫：最新【拍板记录】晚于最新【方案审核】（或评审不存在）→ 回 S4；
+// 按协调方口径取「晚于最近一次评审」而非检查员原文的「晚于方案」——纯选项式拍板、方案不用改
+// 的情形按「晚于方案」判会卡死在回 S4 的循环里。
+const guardComments15: IssueCommentData[] = [
+  { body: "【方案审核】方案评审（第 2 轮）\n裁决：……", url: "https://github.com/x/y/issues/1#issuecomment-1" },
+  { body: "【拍板记录】✅ 拍板（2026-12-10）：修订口径。", url: "https://github.com/x/y/issues/1#issuecomment-2" },
+];
+eq("v06/时序守卫 拍板晚于评审要回S4", decisionStaleAgainstReview(guardComments15), true);
+eq(
+  "v06/时序守卫 评审晚于拍板放行",
+  decisionStaleAgainstReview([
+    { body: "【拍板记录】✅ 拍板：选 A。", url: "https://github.com/x/y/issues/1#issuecomment-1" },
+    { body: "【方案审核】方案评审（第 3 轮）\n对照拍板记录：一致", url: "https://github.com/x/y/issues/1#issuecomment-2" },
+  ]),
+  false,
+);
+eq(
+  "v06/时序守卫 没有拍板记录不触发",
+  decisionStaleAgainstReview([{ body: "【方案审核】方案评审（第 1 轮）", url: "https://github.com/x/y/issues/1#issuecomment-1" }]),
+  false,
+);
+eq(
+  "v06/时序守卫 有拍板无评审（守卫必触发）",
+  decisionStaleAgainstReview([{ body: "【拍板记录】✅ 拍板：选 A。", url: "https://github.com/x/y/issues/1#issuecomment-1" }]),
+  true,
+);
+eq(
+  "v06/时序守卫 取最新一条拍板（旧拍板已核、新拍板未核 → 触发）",
+  decisionStaleAgainstReview([
+    { body: "【拍板记录】✅ 拍板：D1。", url: "https://github.com/x/y/issues/1#issuecomment-1" },
+    { body: "【方案审核】方案评审（第 3 轮）", url: "https://github.com/x/y/issues/1#issuecomment-2" },
+    { body: "【拍板记录】✅ 拍板：D5。", url: "https://github.com/x/y/issues/1#issuecomment-3" },
+  ]),
+  true,
+);
+// decisionsChecked 三方自洽（明文行 ↔ 尾块 ↔ 拍板记录事实）
+eq("v06/自洽 无拍板记录+true 过", decisionsConsistent("无拍板记录", true, 0, 0), true);
+eq("v06/自洽 无拍板记录但事实有拍板 → 不过", decisionsConsistent("无拍板记录", true, 1, 0), false);
+eq("v06/自洽 无拍板记录+false 不过", decisionsConsistent("无拍板记录", false, 0, 0), false);
+eq("v06/自洽 一致+true 过", decisionsConsistent("一致", true, 1, 0), true);
+eq("v06/自洽 一致+false 不过", decisionsConsistent("一致", false, 1, 0), false);
+eq("v06/自洽 一致但零拍板记录 → 应写「无拍板记录」", decisionsConsistent("一致", true, 0, 0), false);
+eq("v06/自洽 冲突+false+P0 计数 ≥1 过", decisionsConsistent("冲突", false, 1, 2), true);
+eq("v06/自洽 冲突但不进 P0 计数 → 不过（冲突按 §5 属方案侧 P0）", decisionsConsistent("冲突", false, 1, 0), false);
+eq("v06/自洽 冲突+true 自相矛盾", decisionsConsistent("冲突", true, 1, 2), false);
+eq("v06/自洽 缺明文行不过", decisionsConsistent("", true, 0, 0), false);
+// 明文行抽取
+eq("v06/明文行 一致", decisionCheckPlain("裁决：成立——P0 0 · P1 0\n拍板对照：一致\n正文"), "一致");
+eq("v06/明文行 冲突（带条目）", decisionCheckPlain("裁决：不成立\n拍板对照：冲突（P0-1 与拍板冲突）"), "冲突");
+eq("v06/明文行 无拍板记录", decisionCheckPlain("拍板对照：无【拍板记录】"), "无【拍板记录】");
+eq("v06/明文行 缺行为空", decisionCheckPlain("裁决：成立——P0 0 · P1 0\n正文无对照行"), "");
+eq("v06/decisionComments 只取拍板记录首行", decisionComments([
+  { body: "【拍板记录】D1", url: "u1" },
+  { body: "正文里提到【拍板记录】字样", url: "u2" },
+  { body: "【拍板记录】D5", url: "u3" },
+]).length, 2);
+const retryAsk15 = decisionCheckRetryAsk("一致", false, 1);
+isTrue(
+  "v06/重问写明规则与三方事实",
+  retryAsk15.includes("decisionsChecked=false") && retryAsk15.includes("共 1 条") && retryAsk15.includes("方案侧 P0") && retryAsk15.includes("不要回显"),
+  "拍板对照重问要写明自洽规则、计数并禁回显",
+);
+// P1-2：S2 复现失败退回 S1 后队列形态——S2 必须回到队列（v0.5 把它丢了，clarifying → proposal 不是合法边）
+eq(
+  "v06/P1-2 S2退回后队列含 S1、S2（回归样例：v0.5 形态 [S1,S3,S4,S6] 不得复现）",
+  queueShapeAfterS2Return(["S3", "S4", "S6"]),
+  ["S1", "S2", "S3", "S4", "S6"],
+);
+eq(
+  "v06/P1-2 从 clarifying(bug) 完整推演：S1 补全后回 S2 重跑复现",
+  queueShapeAfterS2Return(buildQueue("clarifying", true, false).slice(2)),
+  ["S1", "S2", "S3", "S4", "S6"],
+);
+// P2-1：proposal-revising 入口队列与 unshift 叠加（回归样例：#130 双 S4 白跑约 840 万 token）
+eq("v06/P2-1 revising入口队列只排 S5、S6", buildQueue("proposal-revising", false, false), ["S5", "S6"]);
+const revisingEntry15 = buildQueue("proposal-revising", false, false); // [S5,S6]
+const afterS5Shift15 = revisingEntry15.slice(1); // S5 取走 → [S6]
+eq(
+  "v06/P2-1 revising 续跑 S5 完成后恰好一个 S4（叠加后形态）",
+  queueShapeAfterRevise(afterS5Shift15),
+  ["S4", "S6"],
+);
+const inRunEntry15 = buildQueue("proposal-review", false, false); // [S4,S6]
+const afterS4Shift15 = inRunEntry15.slice(1); // S4 取走 → [S6]
+afterS4Shift15.unshift("S5"); // 有 P0/P1 → 修订（队列 [S5,S6]）
+const afterS5Shift15b = afterS4Shift15.slice(1); // S5 取走、修订完成 → 队列 [S6]
+eq(
+  "v06/P2-1 运行内 S4→S5→S4 循环不受入口改动影响",
+  queueShapeAfterRevise(afterS5Shift15b),
+  ["S4", "S6"],
+);
+// P2-4：评审复现纪律改分级抽查（数值写进 SYSTEM）
+isTrue(
+  "v06/P2-4 首席评审 SYSTEM 写明 P0/P1 必核、其余抽查至多 5 处",
+  LEAD_REVIEWER_SYSTEM.includes("必须自己用只读命令复现") && LEAD_REVIEWER_SYSTEM.includes("抽查至多 5 处") && !LEAD_REVIEWER_SYSTEM.includes("每条事实断言自己用只读命令复现"),
+  "评审纪律不再是无上限的逐条复现",
+);
+isTrue(
+  "v06/P2-4 全新评审 SYSTEM 同口径",
+  FRESH_REVIEWER_SYSTEM.includes("必须自己用只读命令复现") && FRESH_REVIEWER_SYSTEM.includes("抽查至多 5 处"),
+  "全新评审员同样按分级抽查",
+);
+eq("v06/成本 S5 换新 agent 开关默认开启", REVISE_FRESH_AGENT, true);
+// P2-3：迁移失败的人工补救命令模板（按读回标签三形态）
+const remedyCoexist15 = moveRemedyCommands({ ok: false, from: "proposal", to: "proposal-review", failedStep: "终检", stderrTail: "", labels: ["status:proposal", "status:proposal-review"], labelsRead: true }, "wujiren/essay-product", 130);
+isTrue(
+  "v06/P2-3 并存形态给逐个 DELETE 多余标签命令",
+  remedyCoexist15.some((l) => l.includes("DELETE")) && remedyCoexist15.some((l) => l.includes("status%3Aproposal")) && !remedyCoexist15.some((l) => l.includes("status%3Aproposal-review")),
+  "并存时只摘多余标签，目标标签保留",
+);
+const remedyEmpty15 = moveRemedyCommands({ ok: false, from: "proposal", to: "gate", failedStep: "确认", stderrTail: "", labels: ["type:bug"], labelsRead: true }, "wujiren/essay-product", 148);
+isTrue(
+  "v06/P2-3 零标签形态给 POST 目标标签命令",
+  remedyEmpty15.some((l) => l.includes("-X POST")) && remedyEmpty15.some((l) => l.includes("labels[]=status:gate")),
+  "读回为空时补打目标标签",
+);
+const remedyUnreadable15 = moveRemedyCommands({ ok: false, from: "proposal", to: "ready", failedStep: "加 status:ready（POST labels）", stderrTail: "", labels: [], labelsRead: false }, "o/r", 9);
+isTrue(
+  "v06/P2-3 读不回形态先 GET 核对再补",
+  remedyUnreadable15.some((l) => l.includes("--jq '.labels[].name'")) && remedyUnreadable15.some((l) => l.includes("-X POST")),
+  "读不回时先核对真实标签",
+);
+const remedyWrong15 = moveRemedyCommands({ ok: false, from: "gate", to: "ready", failedStep: "终检", stderrTail: "", labels: ["status:gate"], labelsRead: true }, "o/r", 9);
+isTrue(
+  "v06/P2-3 恰一个但非目标 → 先补目标再摘",
+  remedyWrong15.some((l) => l.includes("-X POST")) && remedyWrong15.some((l) => l.includes("labels/status%3Agate")),
+  "单标签不符目标时两步命令齐备",
+);
+
+// ────────────────────────── 第 16 组：v0.6 spillover 转出（essay-common#26 缺口 2） ──────────────────────────
+// 边界：只限「维护者【拍板记录】里带出来的越界内容」——评论 id 存在、首行是【拍板记录】、
+// 原话逐字在评论里，三项程序校验；agent 自发现的越界问题不开 issue。
+eq("v06/spill 上限常量 2", SPILLOVER_CAP, 2);
+const decisionComments16: IssueCommentData[] = [
+  { body: "【方案编制】施工方案 v1\n全文：900 过泛跳过", url: "https://github.com/wujiren/essay-product/issues/120#issuecomment-7590000001" },
+  { body: "【拍板记录】✅ 拍板（2026-12-10）：无论多少都展出；同题与类似标题分别展出，属越界内容转出另开 issue。", url: "https://github.com/wujiren/essay-product/issues/120#issuecomment-7591625913" },
+  { body: "【方案审核】方案评审（第 3 轮）\n拍板对照：冲突（……）", url: "https://github.com/wujiren/essay-product/issues/120#issuecomment-7590000003" },
+];
+const goodItem16: SpilloverItem = {
+  title: "同题与类似标题分别展出",
+  type: "feature",
+  decisionCommentId: "7591625913",
+  quote: "同题与类似标题分别展出",
+  body: [
+    "出处：https://github.com/wujiren/essay-product/issues/120",
+    "拍板记录：https://github.com/wujiren/essay-product/issues/120#issuecomment-7591625913",
+    "拍板原话：「同题与类似标题分别展出」",
+    "## 边界（不做什么）",
+    "不改造既有列表页的排序逻辑。",
+  ].join("\n"),
+};
+const goodPlan16 = "## 范围外事项及去处\n- 同题与类似标题分别展出：另开 issue {{spill:1}}（维护者拍板带出的越界内容）";
+eq(
+  "v06/spill 合法声明零问题",
+  spilloverProblems([goodItem16], decisionComments16, goodPlan16, "wujiren/essay-product", 120),
+  [],
+);
+// 三种必须拒的形态：评论 id 不存在 / 首行不是拍板记录 / 原话对不上
+const badId16 = spilloverProblems([{ ...goodItem16, decisionCommentId: "9999999999" }], decisionComments16, goodPlan16, "wujiren/essay-product", 120);
+isTrue("v06/spill 评论id不存在要拒", badId16.some((p) => p.includes("在 issue 评论里找不到")), "出处评论不存在不得开 issue");
+const badFirstLine16 = spilloverProblems([{ ...goodItem16, decisionCommentId: "7590000001" }], decisionComments16, goodPlan16, "wujiren/essay-product", 120);
+isTrue("v06/spill 首行不是拍板记录要拒", badFirstLine16.some((p) => p.includes("首行不是【拍板记录】")), "只允许拍板记录带出的越界内容");
+const badQuote16 = spilloverProblems([{ ...goodItem16, quote: "900 过泛继续跳过" }], decisionComments16, goodPlan16, "wujiren/essay-product", 120);
+isTrue("v06/spill 原话逐字对不上要拒", badQuote16.some((p) => p.includes("逐字找不到")), "quote 必须逐字在拍板记录里");
+const badBody16 = spilloverProblems([{ ...goodItem16, body: "只有标题说明" }], decisionComments16, goodPlan16, "wujiren/essay-product", 120);
+isTrue(
+  "v06/spill 正文缺原话/回链/出处/边界要逐项点名",
+  badBody16.some((p) => p.includes("未包含拍板原话")) && badBody16.some((p) => p.includes("缺拍板记录回链")) && badBody16.some((p) => p.includes("缺出处 issue 完整链接")) && badBody16.some((p) => p.includes("「边界（不做什么）」")),
+  "拟开 issue 正文四要素程序校验",
+);
+const noPlaceholder16 = spilloverProblems([goodItem16], decisionComments16, "## 范围外事项及去处\n- （没写占位符）", "wujiren/essay-product", 120);
+isTrue("v06/spill 缺 {{spill:N}} 占位符要拒", noPlaceholder16.some((p) => p.includes("{{spill:1}}")), "占位符是回填新 issue 链接的锚点");
+const overCap16 = spilloverProblems(
+  [goodItem16, { ...goodItem16, title: "第二项" }, { ...goodItem16, title: "第三项" }],
+  decisionComments16,
+  goodPlan16,
+  "wujiren/essay-product",
+  120,
+);
+isTrue("v06/spill 超上限要拒（每运行 ≤2）", overCap16.some((p) => p.includes("上限 2")), "护栏：每次运行最多 2 个");
+const badType16 = spilloverProblems([{ ...goodItem16, type: "task" }], decisionComments16, goodPlan16, "wujiren/essay-product", 120);
+isTrue("v06/spill type 只允许 bug/feature", badType16.some((p) => p.includes("只允许 bug 或 feature")), "档二按问题性质定类型，转办 task 不做");
+// parseSpillover：fields → 规范化数组（缺键项剔除）
+eq(
+  "v06/spill parseSpillover 取五键齐备的项",
+  parseSpillover({ spillover: [goodItem16, { title: "缺 body" }, "不是对象"], other: 1 }).length,
+  1,
+);
+eq("v06/spill parseSpillover 非数组为空", parseSpillover({ spillover: "x" }).length, 0);
+const spillRetry16 = spilloverRetryAsk(["第一处问题", "第二处问题"]);
+isTrue(
+  "v06/spill 重问点名问题并写明边界",
+  spillRetry16.includes("第一处问题") && spillRetry16.includes("第二处问题") && spillRetry16.includes("维护者【拍板记录】里带出来的越界内容") && spillRetry16.includes("不重编方案其他部分"),
+  "定向重问只修声明与占位符",
+);
+// 参数构造（命令名 gh 字面量，运行时值全在 args）
+eq(
+  "v06/spill gh issue create 参数构造",
+  spilloverCreateArgv("wujiren/essay-product", goodItem16, ["type:feature", "status:new", "source:agent"]),
+  [
+    "issue", "create", "-R", "wujiren/essay-product", "--title", goodItem16.title, "--body", goodItem16.body,
+    "--label", "type:feature", "--label", "status:new", "--label", "source:agent",
+  ],
+);
+eq(
+  "v06/spill 去重检索参数构造",
+  issueSearchArgv("wujiren/essay-product", "同题与类似标题分别展出"),
+  ["issue", "list", "-R", "wujiren/essay-product", "--search", "同题与类似标题分别展出", "--state", "open", "--json", "title,number,url", "--limit", "20"],
+);
+eq(
+  "v06/spill 标签清单参数构造",
+  labelListArgv("o/r"),
+  ["label", "list", "-R", "o/r", "--json", "name", "--jq", ".[].name"],
+);
+// 标签可用性：目标仓缺标签就不带（说明里写明）
+eq(
+  "v06/spill 标签齐备全带",
+  spilloverLabelsFor("bug", ["type:bug", "status:new", "source:agent", "priority:P1"]),
+  { labels: ["type:bug", "status:new", "source:agent"], missing: [] },
+);
+eq(
+  "v06/spill 缺标签降级为 missing（不硬带）",
+  spilloverLabelsFor("bug", ["type:bug"]),
+  { labels: ["type:bug"], missing: ["status:new", "source:agent"] },
+);
+eq(
+  "v06/spill 标签清单读不到 → 一个不带并全列 missing",
+  spilloverLabelsFor("feature", null),
+  { labels: [], missing: ["type:feature", "status:new", "source:agent"] },
+);
+// 去重判定（同主题已有 open issue 不开新，降级为情况说明指向它）
+eq("v06/spill 去重 标题相同命中", spilloverDedupHit(["同题与类似标题分别展出", "别的"], "同题与类似标题分别展出"), true);
+eq("v06/spill 去重 互相包含（长度≥8）命中", spilloverDedupHit(["同题与类似标题分别展出的页面"], "同题与类似标题分别展出"), true);
+eq("v06/spill 去重 短标题包含不算（防误伤）", spilloverDedupHit(["翻页修复方案讨论"], "翻页"), false);
+eq("v06/spill 去重 无关标题不命中", spilloverDedupHit(["完全无关的标题"], "同题与类似标题分别展出"), false);
+eq("v06/spill 去重 空标题不命中", spilloverDedupHit(["x"], "  "), false);
+// gh 输出解析
+eq(
+  "v06/spill issue list JSON 解析",
+  parseIssueList('[{"number":154,"title":"同题与类似标题分别展出","url":"https://github.com/wujiren/essay-product/issues/154"}]'),
+  [{ title: "同题与类似标题分别展出", url: "https://github.com/wujiren/essay-product/issues/154" }],
+);
+eq("v06/spill issue list 非法输出为空", parseIssueList("gh: 出错了"), []);
+eq(
+  "v06/spill gh issue create stdout 提取新 issue 链接",
+  issueUrlOfOutput("https://github.com/wujiren/essay-product/issues/155\n"),
+  "https://github.com/wujiren/essay-product/issues/155",
+);
+eq("v06/spill stdout 无链接返回空串", issueUrlOfOutput("Created issue #156"), "");
 
 // ────────────────────────── 汇总 ──────────────────────────
 log(`selftest：${passed + failed} 个断言，${passed} 过，${failed} 败`);
