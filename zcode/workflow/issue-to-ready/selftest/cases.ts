@@ -53,6 +53,22 @@ const http502Err: CmdOutcome = { exitCode: 1, stdout: "", stderr: "gh: HTTP 502:
 isTrue("transient/stderr的5xx是瞬时", isTransientFailure(http502Err), "词边界命中 5xx");
 eq("transient/端口5222不命中5xx", TRANSIENT_NUMERIC.some((re) => re.test("connect port 5222")), false);
 eq("transient/数字标记表已移出字符串表", TRANSIENT_MARKERS.includes("429"), false);
+// v0.5 热修（2026-12-10 事故②）：GitHub 通用服务端错误措辞「Something went wrong while
+// executing…」进瞬时表——当晚 gh 加标签的真实 stderr 被旧表判成永久失败、不重试。
+const ghTonightErr: CmdOutcome = {
+  exitCode: 1,
+  stdout: "",
+  stderr:
+    "failed to update https://github.com/wujiren/essay-product/issues/148: GraphQL: Something went wrong while executing your query on 2026-12-10T17:10:59Z. Please include `8192:392436:2E4EBB:4BC9E4:6B1ADD20` when reporting this issue.\nfailed to update 1 issue",
+  rejected: false,
+  cmd: "gh",
+};
+isTrue("transient/今晚真实stderr(GitHub服务端错误)判瞬时", isTransientFailure(ghTonightErr), "「Something went wrong while executing」应进重试而不是直接停");
+const valid422Err: CmdOutcome = { exitCode: 1, stdout: "", stderr: "gh: Validation Failed (HTTP 422)", rejected: false, cmd: "gh" };
+isTrue("transient/422校验失败仍非瞬时", isTransientFailure(valid422Err) === false, "4xx 参数错误不放宽成瞬时，走既有停点路径");
+const valid404Err: CmdOutcome = { exitCode: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)", rejected: false, cmd: "gh" };
+isTrue("transient/404不存在仍非瞬时", isTransientFailure(valid404Err) === false, "标签不存在不重试");
+eq("transient/退出码0时stdout含服务端措辞不算瞬时", isTransientFailure({ exitCode: 0, stdout: "Something went wrong（正文引用）", stderr: "", rejected: false, cmd: "gh" }), false);
 
 // ────────────────────────── 第 2 组：extractTail / tryParseFields / fieldsValid / parseTailFields ──────────────────────────
 eq("tail/无尾块返回null", extractTail("正文没有尾块").json, null);
@@ -575,6 +591,69 @@ isTrue(
   "v05r/REPRO_SYSTEM 红线补沙箱契约",
   REPRO_SYSTEM.includes("拷贝") && REPRO_SYSTEM.includes("硬链接") && REPRO_SYSTEM.includes("1 GB") && REPRO_SYSTEM.includes("reproduced=false"),
   "数据安全红线要求沙箱只能放拷贝、数据搬不进沙箱就如实报 false",
+);
+
+// ────────────────────────── 第 14 组：标签迁移热修（REST 先加、确认、再摘、终检） ──────────────────────────
+// 事故样例（2026-12-10）：gh issue edit 把加/摘标签并发成两个 GraphQL mutation（gh 2.106
+// pkg/cmd/pr/shared/editable.go UpdateIssue），加标签撞服务端错误、摘标签已成功——
+// essay-product #148/#130 一度没有任何 status 标签。迁移改 REST 四步，纯函数进名单。
+eq(
+  "move/加标签argv 表单字段不编码",
+  addLabelArgv("wujiren/essay-product", 148, "status:proposal-review"),
+  ["api", "-X", "POST", "repos/wujiren/essay-product/issues/148/labels", "-f", "labels[]=status:proposal-review"],
+);
+eq("move/读回argv jq逐行名", issueLabelsArgv("o/r", 130), ["api", "repos/o/r/issues/130", "--jq", ".labels[].name"]);
+eq(
+  "move/摘标签argv 冒号编码",
+  removeLabelArgv("wujiren/essay-product", 148, "status:proposal"),
+  ["api", "-X", "DELETE", "repos/wujiren/essay-product/issues/148/labels/status%3Aproposal"],
+);
+eq("move/encodeLabelPath 空格也编码", encodeLabelPath("status:needs triage"), "status%3Aneeds%20triage");
+eq(
+  "move/parseLabelNames 逐行解析剔空",
+  parseLabelNames("type:bug\nstatus:proposal\n\n  status:proposal-review  \n"),
+  ["type:bug", "status:proposal", "status:proposal-review"],
+);
+eq("move/parseLabelNames 空输出", parseLabelNames(""), []);
+// 「加成功才摘」的决策
+eq("move/from为空不摘", shouldRemoveOldLabel("", "ready"), false);
+eq("move/from等于to不摘", shouldRemoveOldLabel("proposal", "proposal"), false);
+eq("move/正常迁移要摘", shouldRemoveOldLabel("proposal", "proposal-review"), true);
+// 摘旧标签时旧标签不在：只豁免 404，422 等参数错误不豁免
+eq("move/摘标签404按已摘掉", removedLabelAbsent("gh: Not Found (HTTP 404)"), true);
+eq("move/摘标签422不豁免", removedLabelAbsent("gh: Validation Failed (HTTP 422)"), false);
+// 终检：恰好一个 status:* 且为目标才算迁移成功——新旧并存（事故形态）不算成功
+eq("move/终检 恰一个且为目标算成功", finalStatusCheck(["type:bug", "status:proposal-review"], "proposal-review"), true);
+eq("move/终检 新旧并存不算成功(事故形态)", finalStatusCheck(["status:proposal", "status:proposal-review"], "proposal-review"), false);
+eq("move/终检 零个status不算成功", finalStatusCheck(["type:bug"], "proposal-review"), false);
+eq("move/终检 目标不符不算成功", finalStatusCheck(["status:proposal"], "proposal-review"), false);
+// 入口对多个 status 标签的判定（迁移被中断的中间态，整批列出并停）
+eq(
+  "move/statusLabelsOf 多标签全数列出",
+  statusLabelsOf(["type:bug", "status:proposal", "status:proposal-review"]),
+  ["status:proposal", "status:proposal-review"],
+);
+eq("move/statusLabelsOf 无标签为空", statusLabelsOf(["type:bug"]), []);
+// 「当前停在」只按读回的真实标签说话（事故③：原取脚本自己的认知，与真实标签不符）
+eq(
+  "move/真实状态 读不回要明说",
+  realStatusLabel({ ok: false, from: "proposal", to: "proposal-review", failedStep: "确认 status:proposal-review 已在（读回）", stderrTail: "", labels: [], labelsRead: false }),
+  "读不到真实标签（读回失败）",
+);
+eq(
+  "move/真实状态 恰一个取它",
+  realStatusLabel({ ok: true, from: "proposal", to: "proposal-review", failedStep: "", stderrTail: "", labels: ["type:bug", "status:proposal-review"], labelsRead: true }),
+  "status:proposal-review",
+);
+eq(
+  "move/真实状态 多个并存点名",
+  realStatusLabel({ ok: false, from: "proposal", to: "proposal-review", failedStep: "终检", stderrTail: "", labels: ["status:proposal", "status:proposal-review"], labelsRead: true }),
+  "多个 status 标签并存（status:proposal、status:proposal-review）",
+);
+eq(
+  "move/真实状态 零个要明说",
+  realStatusLabel({ ok: false, from: "proposal", to: "proposal-review", failedStep: "确认", stderrTail: "", labels: ["type:bug"], labelsRead: true }),
+  "没有 status 标签（读回为空）",
 );
 
 // ────────────────────────── 汇总 ──────────────────────────

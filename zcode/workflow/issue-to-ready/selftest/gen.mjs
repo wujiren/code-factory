@@ -114,6 +114,18 @@ const NAMES = [
   "envPathCandidates",
   "parseEnvReadResult",
   "safeSandboxRmArg",
+  // v0.5 调度方热修（2026-12-10 标签迁移非原子事故）：REST 迁移的路径/参数构造与判定
+  "MoveStatusResult",
+  "encodeLabelPath",
+  "addLabelArgv",
+  "issueLabelsArgv",
+  "removeLabelArgv",
+  "parseLabelNames",
+  "statusLabelsOf",
+  "finalStatusCheck",
+  "shouldRemoveOldLabel",
+  "removedLabelAbsent",
+  "realStatusLabel",
 ];
 
 // snippet 禁用的 facade 成员（EvalWorkflowSnippet 里它们不存在，见 SKILL.md §16.6）。
