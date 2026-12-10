@@ -1,4 +1,4 @@
-# issue-to-ready（v0.4）
+# issue-to-ready（v0.5）
 
 一个 ZCode CreateWorkflow 脚本：把一个 GitHub issue 按仓库协作规范的状态机从**任意合法状态**推进到 `status:ready`，全程留痕在 issue 的评论与标签上。
 
@@ -19,7 +19,8 @@
 | --- | --- | --- | --- |
 | `repo` | string | 是 | 目标仓库，形如 `owner/name` |
 | `issue` | number | 是 | 目标 issue 编号 |
-| `checkout` | string | 否 | 本机该仓库的检出路径。提供后 S2 复现（检出须干净）与 S3/S4/S5/S6 读代码使用它——**全程只读**，阶段前后脚本做 `git status --porcelain` 守卫；未提供则 S2 用一次性浅克隆（`.scratch/issue-<N>/`，用后删除），读代码用 `gh api` 读远端。**入口即校验**：检出必须干净，且 HEAD 必须是已推送的提交——HEAD 等于远端 `main` 时署名基线写 `main@<前 8 位>`，HEAD 在其他已推送分支上时写 `<分支名>@<前 8 位>`；不干净或未推送则停在入口并说明（协作规范 §6 基线规则） |
+| `checkout` | string | 否 | 本机该仓库的检出路径。提供后 S2 复现（检出须干净）与 S3/S4/S5/S6 读代码使用它——**全程只读**，阶段前后脚本做 `git status --porcelain` 守卫；未提供则 S2 用一次性浅克隆（`.scratch/issue-<N>/`，用后删除），读代码用 `gh api` 读远端。**入口即校验**：检出必须干净，且 HEAD 必须是已推送的提交——HEAD 等于远端 `main` 时署名基线写 `main@<前 8 位>`，HEAD 在其他已推送分支上时写 `<分支名>@<前 8 位>`；分支 `main` 但落后远端 `main`（远端 main 包含 HEAD 且不相等）也停（v0.5 P2-5）；不干净或未推送则停在入口并说明（协作规范 §6 基线规则） |
+| `allowDataRoots` | json（字符串数组） | 否 | **S2 复现的数据根授权白名单（默认 `[]`，v0.5 P0-1）**。复现前程序只读解析检出 `.env`，把值为「检出之外已存在目录」的数据键列为外部数据根——**默认拒绝**：未列入本参数的外部数据根，复现起的服务一律覆盖到程序创建的系统临时沙箱目录才能连（沙箱模式还必须给阳性对照，证明沙箱里有复现所需数据——空沙箱的「返回空」与 bug 现象相同，不得当复现成功）；把某个数据根路径列入本参数即视为**本次运行显式授权**复现服务按原值连用它（如实落点，程序做有界改动核查并在复现评论里公布改动清单）。启动确认窗口可见本参数——授权对用户明示。无论哪种模式，复现报告必须带「数据根落点表」（每键：原值→实际生效值），缺表或连到未授权数据根的复现结论**不被程序接受**；未授权数据根出现改动按数据安全事件停止 |
 
 ## 怎么运行
 
@@ -31,7 +32,7 @@ CreateWorkflow { saved: { name: "issue-to-ready", args: { repo: "wujiren/essay-p
 
 或直接以 `path` 指向本 `.dwf.ts` 文件并传 `args`。首次运行前需要把脚本交给 `SaveWorkflow`（或由维护者把它放入 `~/.zcode/workflows/`），参数会按元数据块校验。
 
-**状态**（按版本滚动，详见文末版本记录表）：v0.4 为当前修订版（按第 1 轮独立检查第 3 次尝试修订），已完成静态自检（TypeScript 严格模式对照 workflow 契约 facade 零错误＋§16.3 规则逐条自查＋`node scripts/validate.mjs`）与实跑前自测（[selftest/](./selftest/README.md)，`failed === 0`＋生成的 snippet 过 tsc）；workflow 编译器编译与实跑由主会话执行，结果回填版本记录表。**v0.3 已经 workflow 编译器编译通过并实跑三次**（task #114 续跑 / feature #121 / bug #120，运行事实见[第 1 轮实施记录（第 3 次尝试）](https://github.com/wujiren/essay-common/discussions/18#discussioncomment-20280377)）。
+**状态**（按版本滚动，详见文末版本记录表）：v0.5 为当前修订版（按第 1 轮独立检查第 4 次尝试修订：P0×1、P1×3、P2×8 全修），已完成静态自检（TypeScript 严格模式对照 workflow 契约 facade 零错误＋§16.3 规则逐条自查）与实跑前自测（[selftest/](./selftest/README.md)，本地 node 实跑 `failed === 0`＋生成的 snippet 过 tsc）；workflow 编译器编译与 EvalWorkflowSnippet 实跑由主会话执行，结果回填版本记录表。**v0.4 已经 workflow 编译器编译通过并实跑三次**（task #114 续跑 / feature #128 / bug #120 续跑，运行事实见[第 1 轮实施记录（第 4 次尝试）](https://github.com/wujiren/essay-common/discussions/18#discussioncomment-20292454)——本轮暴露 P0-1（复现起服写动部署库）与 gate 校验口径缺陷，v0.5 修订）。
 
 ## 状态路由表（脚本硬编码，来源 essay-common #18 §3）
 
@@ -42,7 +43,7 @@ task/chore/docs: 同 feature
 转办 task:       正文含 出处/改法/验收 三字段（程序校验，task 类型）→ 免 S3–S6，S1 后直达 ready
 ```
 
-入口任意：按 `(type, status)` 从队列中间切入，例如 `status:proposal-review` 进入 → `[S4, S6]`。gate 的 `backTo` 是唯一回边：把目标状态处理器拼回队列头部（`clarifying/reproducing/proposal/proposal-review` 四个合法目标；`reproducing` 仅 bug）。
+入口任意：按 `(type, status)` 从队列中间切入，例如 `status:proposal-review` 进入 → `[S4, S6]`。gate 的 `backTo` 是唯一回边：把目标状态处理器拼回队列头部（`clarifying/reproducing/proposal/proposal-review/blocked` 五个合法目标，v0.5 P2-1 起加 `blocked`——gate「补环节」缺的是等拍板类环节时直达 `blocked`（§4.1 S11），不再经 proposal-review 空转一轮评审；`reproducing` 仅 bug）。
 
 **标签恒等于「正在处理的状态」**：每步开始前程序重读 issue 真实标签（外部改动即停），每步结束时按队列头迁移。
 
@@ -56,6 +57,7 @@ task/chore/docs: 同 feature
 | `status:in-progress` | 停＋上报（已有人在做） |
 | `status:ready` | 直接结束（无事可做） |
 | `status:blocked` | 停（解除是外部事件） |
+| checkout 分支 `main` 落后远端 `main`（HEAD 已推送、≠远端 main、远端 main 包含 HEAD；v0.5 P2-5） | 停——基线必须锚定当前远端 main 或已推送的非 main 分支（第 4 次尝试两个 run 的 agent 都自查了与远端 main 的差异，但此前靠自觉） |
 
 ## 状态处理器 × 模型
 
@@ -65,11 +67,11 @@ task/chore/docs: 同 feature
 | S0 核对 A0 | 一致性比对（全新上下文） | `…GLM-5.3-Flash$high` | `{consistent}` | 不一致 → 打回重整一次（同一整理员带核对意见重整、全新核对员复核；重整评论由程序写明取代上一条摘要，v0.4 P2-1）；复核仍不一致 → 附指针进 S1＋复核评论末尾程序备注 |
 | S1 编制 C1 | 按类型要素表（§4.2）写正文（范围上限：只按模板重排补全、不新增模板外章节、不编造，v0.3 P1-3） | bug/feature：`…GLM-5.4$high`；task/chore/docs 降档：`…GLM-5.3-Flash$high`（v0.2 P1-4） | `{done}` | 折叠块程序校验（原文未保留拒绝写入，v0.2 P1-3）；行数只记日志不评价（v0.4 P2-5） |
 | S1 核对 C2 | 要素齐备性核对（全新，只看新正文；范围上限见下，v0.3 P1-2） | `…GLM-5.4$high`（不降档，v0.3 P1-2） | `{elementsComplete, missing[], unfixableNotes[]}`（v0.3 P0-1） | 首行裁决与尾块一致性校验（含 notes 前缀互斥对账，v0.4 P1-1）后三支路由：齐备 → bug 走 S2 / 其余走 S3（unfixableNotes 作备注留痕不拦）；有可补缺失 → 打回 C1；真缺（无可打回缺失）→ blocked |
-| S2 复现 R1 | 照正文复现步骤实跑＋取证（bug 专属） | `…GLM-5.3-Flash$high` | `{reproduced}` | true → S3；false → 回 S1（附差异）；返回后程序验 `git status` 守卫 |
-| S3 方案 P1 | 取舍点＋验收映射 | `…GLM-5.4$max` | `{done, splitNeeded}` | 发【方案编制】评论（含 verdict 尾块）→ S4；检出「一个 PR 做不完」→ 方案全文仍挂【方案编制】发出，另发简短【情况说明】通报 blocked（拆分等拍板，不自动拆；重跑时程序注入已有方案与拍板记录，v0.4 P2-2） |
-| S4 评审 V1 | 逐条 P0/P1/P2 分级（§5 锚点） | `…GLM-5.4$high` | `{p0, p1}` | 纯计数终止：`p0==0 && p1==0` → S6；否则 → S5 |
-| S5 修订 P1′ | 拿整篇评审正文修方案（= S3 同一 subagent） | `…GLM-5.4$max` | `{done}` | 评论挂【方案编制】（v0.4 P2-3）；回 S4 再审（P1 必修必再审） |
-| S6 gate G1 | §8 清单对照（全新只读，非编制者） | `…GLM-5.3-Flash$high` | `{verdict: pass/backTo/invalid, backTo?}` | pass → 打 ready，成功结束；backTo → 校验枚举后回退；invalid → 停止上报（不关 issue，标签停在 gate） |
+| S2 复现 R1 | 照正文复现步骤实跑＋取证（bug 专属）；**起服前按程序注入的「数据根落点」覆盖数据键（v0.5 P0-1：未授权根强制沙箱＋阳性对照，授权根如实落点）** | `…GLM-5.3-Flash$high` | `{reproduced}` | 程序先只读解析检出 `.env`、判定外部数据根并建沙箱；返回后程序验 `git status` 守卫＋**落点表程序校验**（缺表/沙箱违规/缺阳性对照 → 定向重问一次，仍不过不接受复现结论；连到未授权数据根 → 数据安全事件停止）＋**有界改动核查**（时间戳文件＋`find -newer`，改动清单写进复现评论；未授权根有改动按数据安全事件停止）；true → S3；false → 回 S1（附差异） |
+| S3 方案 P1 | 取舍点＋验收映射 | `…GLM-5.4$max` | `{done, splitNeeded, pendingDecision}`（v0.5 P1-3：§14 是否有自标「必须先拍板/挡施工/硬前置」的条目） | 发【方案编制】评论（含 verdict 尾块，v0.5 P2-8 起捕获链接注入 S4）→ S4；检出「一个 PR 做不完」→ 方案全文仍挂【方案编制】发出，另发简短【情况说明】通报 blocked（拆分等拍板，不自动拆；重跑时程序注入已有方案与拍板记录，v0.4 P2-2） |
+| S4 评审 V1 | 逐条 P0/P1/P2 分级（§5 锚点）；v0.5 P2-2 起正文第一行直接写裁决行（不重复标签行）；v0.5 P2-6 起续跑 round 1 也按复审口径；v0.5 P2-3 起轮次跨运行续号 | `…GLM-5.4$high` | `{p0, p1}` | 纯计数终止：`p0==0 && p1==0` → **先查拍板闭合**（v0.5 P1-3：`pendingDecision≠false` 且 issue 无【拍板记录】首行评论 → blocked 等拍板，协作规范 §15；判定不了保守处理）→ S6；否则 → S5 |
+| S5 修订 P1′ | 拿整篇评审正文修方案（= S3 同一 subagent） | `…GLM-5.4$max` | `{done, pendingDecision}`（修订碰过 §14 时如实更新，v0.5） | 评论挂【方案编制】（v0.4 P2-3；v0.5 P2-8 起捕获链接）；回 S4 再审（P1 必修必再审） |
+| S6 gate G1 | §8 清单对照＋拍板闭合第 4 查项（v0.5 P1-3，协作规范 §15；全新只读，非编制者） | `…GLM-5.3-Flash$high` | `{verdict: pass/backTo/invalid, backTo?}` | 校验三道：枚举合法、明文结论↔尾块一致、**✅ 引用存在性（拆段匹配）＋清单外 ✅ 处置**（v0.5 P1-1）；未过 → 正文以「程序校验未过，结论仅供参考」留痕（不带尾块）＋停止并指明没过的哪道（v0.5 P1-2）。pass → 程序再查拍板闭合（兜底）→ 打 ready，成功结束；backTo → 校验枚举后回退（目标 `blocked` 直达等拍板，v0.5 P2-1）；invalid → 停止上报（不关 issue，标签停在 gate） |
 
 上下文模型（黑板架构）：issue 是节点唯一共享介质；程序只注入点对点最小载荷——S1 编制者拿 S0 的 gaps（及 S2 复现差异）、S5 拿整篇评审正文、gate 拿最近一轮评审的 p0/p1 计数；其余材料各节点自己从 issue 只读读取。**从 `clarifying` 及之后的状态续跑时（S0 不在队列），程序解析 issue 上已有评论的隐藏尾块，把 S0 的结论回填给编制员**——gaps 取自最新一条【方案编制】意图整理评论（含 v0.4 的「S0·重整」）的尾块，意图核对不一致指针取自最新一条【方案审核】意图一致性核对评论（含「S0·复核」）的尾块（v0.2 P2-2）；回填文本开头注明「以下是早先轮次的 S0 结论，按现行口径自行判断是否仍属缺口」（v0.4 N7①，早先轮次口径可能偏宽，不做语义过滤）。规则（§4.2 要素表、§5 锚点、§8 清单）不抄进 prompt，由 subagent 开工前读仓库现行 `AGENTS.md` 与 `docs/实现手册/collaboration/协作规范.md`（有 checkout 读本地，否则 `gh api` 读远端）；脚本只硬编码路由表与标签集合。
 
@@ -131,11 +133,13 @@ S5 修订的标签 v0.3 硬编码为【执行处置】，v0.4（P2-3）改为【
 | gate 回退 | 同一目标累计 ≥ 2 次 | `blocked` |
 | 全局步数 | 外层调度循环硬上限 30 步 | 停＋【情况说明】＋上报 |
 | verdict | 降级链第 4 层仍失败 | 停＋【情况说明】＋上报 |
-| gate 质量 | pass 的每项 ✅ 必须附正文位置引用且程序验证引用真实存在（重试一次后仍不存在即停）；明文结论与尾块做一致性校验 | 停＋上报 |
+| gate 质量 | 清单行（✅ 行首）的引用程序验证真实存在（v0.5 P1-1 起**拆段匹配**：括号按「；」拆段、段内「……」章节名或评论数字 id 都可命中——#120 的复合引用 6→16 行全灭是旧整段匹配的口径缺陷）；清单外 ✅ 不允许（`ticksOutsideChecklist` 点名）；明文结论与尾块做一致性校验；定向重问一次（写明匹配规则、禁回显格式说明），仍不过 → **正文以「程序校验未过，结论仅供参考」留痕（不带尾块，避免被当成有效裁决解析）＋停止并指明实际没过的哪道**（v0.5 P1-2） | 停＋上报（留痕 gate 正文） |
+| S4→S6 / gate→ready 拍板闭合（v0.5 P1-3） | `pendingDecision≠false`（§14 有自标「挡施工」条目，或字段缺失且文本判定不了——保守）且 issue 上无【拍板记录】首行评论 | 不迁 gate / 不打 ready，置 `blocked` 等拍板（协作规范 §15；解除＝发【拍板记录】后改回原状态重跑） |
 | S1 原文保留（v0.2） | 程序校验新正文以 `<details>` 折叠块开头且提报人原文逐字在内 | 不过先做一次「只补折叠结构」的定点小修；仍不过**拒绝写入 issue**（不丢原文、不静默计数），计同题 3 败护栏 |
 | S1 核对三支路由（v0.3 P0-1，v0.4 P1-1 补互斥） | 首行裁决 ↔ 尾块（`elementsComplete`/`missing`/notes 前缀互斥）一致性校验通过后才路由 | 齐备 → 通过（`unfixableNotes` 进评论备注区，不拦）；有可补缺失 → 打回循环（3 败转 `blocked`）；真缺（不齐备且无可打回缺失）→ 直接 `blocked` 等提报人/维护者，备注不写成「信息真缺」；不一致（含 `elementsComplete=true` 而 notes 含「必要要素：」前缀的自相矛盾形态）→ 定向重问一次，仍不一致停＋上报 |
 | S2 零代码改动 | 复现前后 `git status --porcelain --untracked-files=no` 必须逐字节相同；另外 checkout 只读守卫比对完整 `--porcelain`（未跟踪差异允许重试一次） | 阶段失败：重试一次后停＋上报，程序不回滚 |
 | S2 复现安全 | 红线写进 prompt：零代码改动、只读数据、本地服务只听回环、返回前终止自己启动的进程并列出（PID、端口）；R1 严格按正文步骤执行，跑不通如实 `reproduced:false`，不得即兴换路 | 违反即阶段失败 |
+| S2 数据根落点守卫（v0.5 P0-1：默认拒绝、显式授权） | 程序只读解析检出 `.env`，值为「检出之外已存在目录」的键列为外部数据根；未授权 → 程序建临时沙箱、ask 要求全部数据键覆盖到沙箱再起服且 `reproduced=true` 必须附阳性对照（空沙箱「返回空」＝bug 现象，不得当复现成功）；授权（`allowDataRoots` 参数）→ 如实落点。报告必须带落点表（每键：原值→实际），程序逐行解析校验 | 缺表/沙箱违规/缺阳性对照 → 定向重问一次，仍不过不接受复现结论（停＋指明原因）；连到未授权数据根 → 数据安全事件停止（醒目【情况说明】，程序不回滚）；S2 前后对全部外部根做有界改动核查（时间戳＋`find -newer`，2 分钟超时/根），改动清单写进复现评论，核查失败写「未能核查」不虚判 |
 | checkout 只读守卫 | S2/S3/S4/S5/S6 阶段前后比对 `git -C <checkout> status --porcelain`，有差异即阶段失败并在回报里列差异文件 | 停＋上报 |
 | 瞬时网络错误（v0.2 P1-1，v0.3 修订判定口径） | 判定顺序是硬规则：先看 `world.run` rejection（一律瞬时）→ 再看退出码（**0 一律不算失败**）→ 真实失败只看 stderr，数字型标记（429 / 5xx）加词边界。v0.2 对 stderr＋stdout 拼串做子串匹配、不看退出码，读 issue 的「Network」、提交号十六进制里的「429」都把成功命令当成瞬时失败重试过 | 幂等命令（读取、标签迁移、正文写入、浅克隆）退避重试，最多 3 次尝试；**发评论非幂等**——重试前先按评论末尾的隐藏内容指纹取回评论查重，命中视为已发出；非瞬时错误（422 / 404 / 标签不存在）不重试，走既有停点路径 |
 | 命令 rejection 兜底 | 所有命令经命令包装器（gh / git / rm / node / sleep，命令名全字面量）执行，超时 / spawn 失败 / 输出超 16MiB 的 rejection 被合成失败结果 | 走既有停点路径：能留言时发【情况说明】（哪一步、哪条命令、什么原因），结构化 return |
@@ -154,7 +158,7 @@ S5 修订的标签 v0.3 硬编码为【执行处置】，v0.4（P2-3）改为【
 
 ## 实跑前自测（v0.3 起）
 
-前两版都是到真实 issue 上才暴露回归。v0.3 起在实跑前先跑一遍纯函数样例：[`selftest/gen.mjs`](./selftest/gen.mjs) 从脚本按名单抽取纯声明，与 [`cases.ts`](./selftest/cases.ts) 拼成 snippet，交给 `EvalWorkflowSnippet`（SKILL.md §16.6）同步执行。怎么跑、覆盖哪些函数、怎么加样例见 [selftest/README.md](./selftest/README.md)。样例覆盖 11 组（v0.4 起），其中三组是实跑事故的直接样例：成功命令 stdout 含「Network」/ 提交号含「429」不得被当成瞬时失败；首行「要素齐备（成立）」＋ `elementsComplete=true` ＋ 只有 `unfixableNotes` 不得判 blocked；「齐备 + notes 含『必要要素：』前缀」的自相矛盾尾块必须判不一致（v0.4 P1-1，对照样例取 #121/#120 实跑的真实无前缀 notes）。
+前两版都是到真实 issue 上才暴露回归。v0.3 起在实跑前先跑一遍纯函数样例：[`selftest/gen.mjs`](./selftest/gen.mjs) 从脚本按名单抽取纯声明，与 [`cases.ts`](./selftest/cases.ts) 拼成 snippet，交给 `EvalWorkflowSnippet`（SKILL.md §16.6）同步执行。怎么跑、覆盖哪些函数、怎么加样例见 [selftest/README.md](./selftest/README.md)。样例覆盖 12 组（v0.5 起，140 断言；本地 node 实跑 `failed === 0`），其中数组是实跑事故的直接样例：成功命令 stdout 含「Network」/ 提交号含「429」不得被当成瞬时失败；首行「要素齐备（成立）」＋ `elementsComplete=true` ＋ 只有 `unfixableNotes` 不得判 blocked；「齐备 + notes 含『必要要素：』前缀」的自相矛盾尾块必须判不一致（v0.4 P1-1）；**v0.5 新增第 12 组**——P1-1 复合引用拆段匹配与清单外 ✅ 处置（样例取 #120 gate 留底真句）、P0-1 `.env` 解析/外部数据根判定/落点表程序校验（含沙箱缺阳性对照的假复现防线）、P1-3 `pendingDecision` 回填兜底（#120 真句）、P2-3 续号。
 
 ## 当前状态与版本记录
 
@@ -166,3 +170,4 @@ S5 修订的标签 v0.3 硬编码为【执行处置】，v0.4（P2-3）改为【
 | v0.2 | 2026-12-10 | P1×4 全修：①命令层分类重试（幂等命令退避重试 ≤3 次尝试；发评论带隐藏内容指纹、重试前查重；非瞬时错误不重试）；②行数标尺降为非阻断备注（删软提示全量重写）；③行数度量改程序侧（折叠块校验＋定点小修＋拒绝写入不静默计数）；④编制员读取白名单＋task/chore/docs 降档 Flash$high。S1 路径同类隐患：正文写入改 `--body-file`＋临时文件保险带。P2 修 3 条（P2-1 停止说明带状态与续跑方式、P2-2 续跑回填 S0 gaps、P2-5 待补活锁转 blocked）；P2-3、P2-4 不修，理由见 PR 逐条回应表。静态自检同 v0.1 方法，零错误。**已经 workflow 编译器编译通过并实跑一次**（运行 dwfrun-b588f3b2：28 分 29 秒、34 步、约 211 万 token，中途 provider 限流约 10 分钟）。实跑结果：编制成本 310 万→13.4 万 token、折叠块校验/行数标尺/续跑回填/指纹查重均见效；但发现缺陷 D–I，其中 P2-5 的「missing 全为待补·不可补 → blocked」护栏把要素齐备的 #114 误判成 `status:blocked`（根因是核对协议自相矛盾＋程序只看 missing 数组，v0.3 修复），瞬时误重试也浪费了多次 7 秒退避（缺陷 E，v0.3 修复） | 按第 1 轮独立检查修订（4 条 P1：瞬时 EOF 终止运行丢弃 S1 产物；软提示触发约 30 分钟不可能收敛的整篇重写；行数度量不校验折叠块；编制员读取无界＋模型档位偏高——单 task 320 万 token / 41 分钟） | PR：code-factory「fix(workflow): issue-to-ready v0.2」（堆叠于 PR #4，base=`feat/issue-to-ready-workflow`）。检查：[第 1 轮独立检查](https://github.com/wujiren/essay-common/discussions/18#discussioncomment-20277644)（依据）；[第 1 轮实施记录](https://github.com/wujiren/essay-common/discussions/18#discussioncomment-20277526)（事实）。**实跑与对应检查**：[第 1 轮实施记录（第 2 次尝试：task #114，v0.2）](https://github.com/wujiren/essay-common/discussions/18#discussioncomment-20278576)；[第 1 轮独立检查（第 2 次尝试，v0.2）](https://github.com/wujiren/essay-common/discussions/18#discussioncomment-20278758)（P0×1 / P1×3 / P2×4，不通过） |
 | v0.3 | 2026-12-10 | P0×1 全修：S1 核对协议改三字段互斥（`elementsComplete` / `missing` / `unfixableNotes`）＋首行裁决与尾块一致性校验（复用 gate acceptGate 模式）＋三支路由（齐备→通过、可补缺失→打回循环、真缺→blocked）；`unfixableNotes` 进核对评论备注区留痕不拦。P1×3 全修：①瞬时错误判定先看退出码（0 一律不算失败）、只看 stderr、数字标记词边界；②核对范围上限写进 persona/ask（只核必要要素、锚点抽查至多 5 处、不实跑构建或工具链），模型保持 GLM-5.4$high 不降档；③编制范围上限写进 persona/ask（只按类型要素模板重排、不新增模板外章节、不编造，补充事实须给出处）。P2 修 3 条（评论只留程序追加的权威尾块；enterBlocked 与 stopWithNotice 口径对齐、真缺与备注分开表述、列表标记统一由 enterBlocked 负责；S0 gaps 收紧为「挡开工的必要要素缺口」）；P2-4（大 payload 走 argv）不修——`world.run` 无标准输入，保留 `--body-file`＋临时文件保险带，理由见 PR 逐条回应表。新增 [`selftest/`](./selftest/README.md) 实跑前自测（82 断言全过，含两次事故的直接样例；生成的 snippet 过 tsc）。静态自检同 v0.1 方法零错误。**已经 workflow 编译器编译通过并实跑三次**（task #114 续跑 / feature #121 / bug #120；运行事实与独立检查见[第 1 轮实施记录（第 3 次尝试）](https://github.com/wujiren/essay-common/discussions/18#discussioncomment-20280377)与[第 1 轮独立检查（第 3 次尝试）](https://github.com/wujiren/essay-common/discussions/18#discussioncomment-20280720)——本行初稿写作时为「未编译未实跑」，编译与实跑发生在独立检查之前，此处按 v0.4 P2-6 同步） | 按第 1 轮独立检查（第 2 次尝试）修订：要素齐备的 issue 被误置 blocked（P0-1）；成功命令被当瞬时失败反复重试（P1-1）；第 1 次核对 143 万 token 无范围界（P1-2）；编制员编造原文没有的验收细节（P1-3） | PR：code-factory「fix(workflow): issue-to-ready v0.3」（堆叠于 PR #5，base=`feat/issue-to-ready-workflow-v0.2`）。检查：[第 1 轮独立检查（第 2 次尝试）](https://github.com/wujiren/essay-common/discussions/18#discussioncomment-20278758)（依据）；[第 1 轮实施记录（第 2 次尝试）](https://github.com/wujiren/essay-common/discussions/18#discussioncomment-20278576)（事实） |
 | v0.4 | 2026-12-10 | P1×1 全修：S1 三字段协议的互斥整体落进程序——`elementsComplete=true` 而 `unfixableNotes` 含「必要要素：」前缀的自相矛盾尾块判不一致（v0.3 的对账不看 notes 前缀，会被当通过放行并写成非阻断备注），走定向重问（文案写明两种改法：确属补不了的必要要素 → elementsComplete 改 false、首行相应改写；不属于必要要素 → 去掉前缀），仍不一致停止；矛盾样例与 #121/#120 真实无前缀 notes 对照入自测。P2×6 全修：①S0 核对判不一致 → 打回重整一次（同一整理员带核对意见重整、标题「S0·重整」，程序写明取代上一条摘要评论含其 id）＋全新核对员复核（「S0·复核」）；复核仍不一致 → 指针进 S1＋复核评论末尾程序备注；裁决行模板措辞改为与路由一致（不再写程序并不执行的「P0 挡下游」）；②拆分路径拆两条评论（方案全文挂【方案编制】含 verdict 尾块，简短【情况说明】口径对齐 enterBlocked、重跑说明如实），重跑时注入已有方案评论指针与拍板记录优先级（不再写「首次编制」），方案正文首行重复标签由程序剥掉；③S5 修订评论标签改【方案编制】（reviewAsk 双匹配保留一个版本期）；④发布前剥正文末尾 subagent 自写的 AI-Agent 署名行（权威 footer 唯一，正文中间提及不碰）；⑤行数标尺只记日志不评价（删偏离判断、评论备注与 softRange），理由写入本文；⑥文档同步（本节状态滚动化、selftest 期望以 `failed === 0` 为准、PR #6 描述补验证状态）。另：续跑回填加「早先轮次结论按现行口径自行判断」提示（N7①）。不修、记 PR「未做与后续」：N4（task 14 节模板可选化，等维护者定）、N5（核对 token 构成未查）、评论发布单 argv（`gh api -F body=@file` 可行但换命令牵动瞬时错误分类）、N6（外部停止中间态非脚本缺陷）。 | 按第 1 轮独立检查（第 3 次尝试）修订：S1 三字段互斥只落了一半（矛盾尾块被当通过放行，P1-1）；S0 无重整回路、有误摘要滞留 issue（P2-1）；拆分路径整份方案挂【情况说明】且 verdict 不落 issue、拍板后重跑全量重编（P2-2）；S5 修订标签语义错位（P2-3）；双 AI-Agent footer（P2-4）；行数标尺连续失真（P2-5）；文档过时（P2-6） | PR：code-factory「fix(workflow): issue-to-ready v0.4」（堆叠于 PR #6，base=`feat/issue-to-ready-workflow-v0.3`）。检查：[第 1 轮独立检查（第 3 次尝试）](https://github.com/wujiren/essay-common/discussions/18#discussioncomment-20280720)（依据，P1×1/P2×6 不通过）；[第 1 轮实施记录（第 3 次尝试）](https://github.com/wujiren/essay-common/discussions/18#discussioncomment-20280377)（事实） |
+| v0.5 | 2026-12-10 | P0×1、P1×3、P2×8 全修（12 条）。**P0-1 复现红线不覆盖服务进程写库**（已实际发生：复现员起 dev 服务经检出 `.env` 数据键写动部署库 412 行）：新参数 `allowDataRoots`（默认空，启动确认窗口可见）——S2 前程序只读解析检出 `.env`，值为「检出之外已存在目录」的键列为外部数据根，**默认拒绝**（未授权 → 程序建临时沙箱、ask 要求全部数据键覆盖到沙箱再起服、`reproduced=true` 必须附阳性对照——空沙箱「返回空」与 bug 现象相同不得当复现成功，给不出对照如实报 false）、**显式授权**（列入参数才可按原值连用，如实落点）；报告必须带「数据根落点表」（每键：原值→实际），程序逐行解析校验——缺表/沙箱违规/缺阳性对照定向重问一次仍不过即不接受复现结论（不能只靠提示词）；连到未授权数据根按数据安全事件停止；S2 前后对全部外部根做有界改动核查（时间戳＋`find -newer`，2 分钟超时/根），改动清单写进复现评论，未授权根有改动即事故。**P1-1 gate ✅ 引用校验与 ask 口径不一致**（复合引用必然校验失败，#120 两败停机 6→16 行）：ask 收紧为「一个括号一个引用（正文章节名原文或评论完整链接）」、✅ 只允许出现在清单行；`checkGateRefs` 放宽为拆段匹配（按「；」拆段、段内「……」章节名或评论数字 id 兜底命中）、括号允许一层嵌套；重问写明比对规则并列两类违规行、要求不回显格式说明；清单外 ✅ 由 `ticksOutsideChecklist` 程序点名（留底被点名的 6 行里就有一行清单外「属实」记号）。**P1-2 gate 校验失败丢正文、停止说明不指明原因**：`acceptGate` 失败改返回 `{kind:"unvalidated", body, json, reasons}`，调用点先把正文以「程序校验未过，结论仅供参考」为题发布（**不带尾块**——未过校验的 verdict 不得在后续运行被当成有效裁决解析，选不带尾块而非解析跳过：确定性隔离不依赖每处解析器都记得跳过）再停止；停止说明写明实际没过的哪道；「pass 的 ✅ 引用」措辞去掉「pass 的」。**P1-3 挡施工拍板无程序化放行条件**：`planAsk`/`reviseAsk` 尾块加 `pendingDecision`；S4→S6 与 gate pass 前程序查「pendingDecision≠false 且无【拍板记录】首行评论」→ blocked 等拍板（回退点/解除方式对齐协作规范 §15 与 §4.1 S11；字段缺失时从最新【方案编制】评论 §14 文本程序判定，判定不了保守按有待拍板，不得默认放行）；gateAsk 清单补第 4 查项。P2：①gate backTo 目标加 `blocked`（缺拍板直达等拍板，不再空转一轮 S4+S6；明文保持 §8 三选一措辞）；②评审正文第一行直接写裁决行（ask 层，不在发布点剥行——第二行带裁决摘要）；③版本号/评审轮次按既有评论续号（`maxPatternNumber`）；④只能回问提报人的缺口直接进 `unfixableNotes`（不进 missing 空转修订循环）；⑤入口查检出落后远端 main；⑥续跑 round 1 也按复审口径（`reviewAsk` 加 `resumed`）；⑦S1 裁决行措辞与路由一致（可补→打回修订，补不了→blocked）；⑧S3/S5 发布点捕获评论链接注入 S4 评审对象（免全量扫评论）。自测扩至 12 组 140 断言（#120 留底真句样例）；对留底两份 gate 回答做离线复刻验证（旧规则 6/16 行不过、新规则各剩 1 行且剩余项正是重问点名可修的形态）。 | 按第 1 轮独立检查（第 4 次尝试）修订：复现起服写动部署库（P0-1，数据安全）；gate 引用校验口径缺陷致 S6 逢跑必停（P1-1）；gate 失败丢检查员正文且停止说明误导（P1-2）；ready 放行条件不完整、依赖 gate 检查员越权（P1-3）；P2×8 为成本与口径项（见 PR 逐条回应表） | PR：code-factory「fix(workflow): issue-to-ready v0.5」（堆叠于 [PR #7](https://github.com/wujiren/code-factory/pull/7)，base=`feat/issue-to-ready-workflow-v0.4`）。检查：[第 1 轮独立检查（第 4 次尝试）](https://github.com/wujiren/essay-common/discussions/18#discussioncomment-20292908)（依据，P0×1/P1×3/P2×8 不通过）；[第 1 轮实施记录（第 4 次尝试）](https://github.com/wujiren/essay-common/discussions/18#discussioncomment-20292454)（事实） |
