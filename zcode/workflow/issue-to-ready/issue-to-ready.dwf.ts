@@ -17,8 +17,29 @@ args:
 */
 
 // ============================================================================
-// issue-to-ready v0.2 —— 把一个 GitHub issue 按状态机推进到 status:ready
+// issue-to-ready v0.3 —— 把一个 GitHub issue 按状态机推进到 status:ready
 // 设计源：wujiren/essay-product discussion #126（方案与详细配置，10 节）
+//
+// v0.3（按第 1 轮独立检查第 2 次尝试修订，discussion #126#discussioncomment-20278758）：
+// - P0-1 S1 要素核对协议改三字段互斥（elementsComplete / missing / unfixableNotes），
+//   首行裁决与尾块做一致性校验（复用 gate acceptGate 模式：不一致定向重问一次，仍不一致
+//   停），程序三支路由：齐备→通过（notes 留痕不拦）、有可补缺失→打回循环、真缺→blocked。
+//   修掉 v0.2 P2-5 引入的误判：要素齐备、missing 全为待补备注的 issue 被置为 blocked。
+// - P1-1 瞬时错误判定先看退出码（退出码 0 一律不算失败）、只看 stderr、数字标记加词边界
+//   ——修掉「stdout 含 Network / 提交号十六进制含 429 的成功命令被反复重试」。
+// - P1-2 要素核对范围上限写进 persona 与 ask：只核必要要素、锚点抽查至多 5 处、不实跑
+//   构建或工具链（实跑取证是复现环节的事）；模型保持 GLM-5.4$high 不降档。
+// - P1-3 正文编制范围上限写进 persona 与 ask：只按类型要素模板重排补全、不新增模板外
+//   章节、不编造提报人原文没有的事实；补充事实必须给出出处，给不出就标待补。
+// - P2-1 发布前剥掉 subagent 自带的 verdict 尾块，每条评论只保留程序追加的权威尾块。
+// - P2-2 enterBlocked 与 stopWithNotice 口径对齐（状态行 / 谁解除 / 从哪个状态续跑），
+//   列表标记统一由 enterBlocked 负责；真缺与备注分开表述，备注不再写成「信息真缺」。
+// - P2-3 S0 gaps 收紧为「会挡住下游开工的必要要素缺口」，非要素表要求的佐证不再列为待补
+//   （上一轮它被回填进 S1，最终喂出 P0-1 的误判）。
+// - 新增 selftest/（实跑前自测）：gen.mjs 从本脚本抽取纯声明与 cases.ts 拼成 snippet，
+//   实跑前用 EvalWorkflowSnippet 先跑样例（覆盖两轮事故的直接样例），见 selftest/README.md。
+// - P2-4 不修：评论发布仍走单个 argv——world.run 没有标准输入，保留 --body-file +
+//   临时文件保险带的做法；正文写入本身已是 --body-file。
 //
 // 边界：
 // - 只做 issue 阶段（S0–S7）。施工（S8 起）不碰：不建分支、不开 PR、不改代码。
@@ -135,9 +156,12 @@ const BODY_END = "<!--issue-body-end-->";
 const PLAN_BEGIN = "<!--plan-begin-->";
 const PLAN_END = "<!--plan-end-->";
 
-// v0.2（P2-5）：核对员对「编制员声明无法补齐且理由成立」的待补项用此前缀单列进
-// missing。协议字面量与 checklistAsk 里的文字必须保持一字不差（改一处就两处一起改）。
-const UNFIXABLE_PREFIX = "待补·不可补：";
+// v0.3（P0-1）：unfixableNotes 的内部前缀——只用于标出「补不了的必要要素」（真缺，
+// 路由进 blocked 的依据之一）；不带此前缀的 notes 是不影响开工的备注，永不作为 blocked
+// 依据，也不得被写成「信息真缺」。不再进 missing（v0.2 的「不算缺失却写进 missing」
+// 协议自相矛盾，是误判 blocked 的根因）。协议字面量与 checklistAsk 里的文字必须保持
+// 一字不差（改一处就两处一起改）。
+const UNFIXABLE_PREFIX = "必要要素：";
 // v0.2（P1-3）：修订打回清单里的折叠块程序校验项（同上，与 fixFoldAsk / persona 口径一致）
 const FOLD_MISSING_ITEM = "提报人原文折叠块——把完整提报人原文逐字放进新正文最开头的 <details> 折叠块，其余内容一字不改（程序校验项，非要素判断）";
 
@@ -177,6 +201,14 @@ interface FoldCheck {
 interface GateAccepted {
   kind: "pass" | "backTo" | "invalid";
   target: string;
+  body: string;
+  json: string;
+}
+// v0.3（P0-1）：S1 要素核对的已校验结果——首行裁决与尾块三字段对账一致后才交给路由
+interface ChecklistAccepted {
+  complete: boolean; // 尾块 elementsComplete
+  missing: string[]; // 可打回编制员补的缺失（使要素不齐备且还能补上的）
+  unfixableNotes: string[]; // 编制员声明补不了的待补项（必要要素带 UNFIXABLE_PREFIX）
   body: string;
   json: string;
 }
@@ -322,9 +354,12 @@ function contentFingerprint(core: string): string {
   return `${fnv1a(core, 0x811c9dc5)}${fnv1a(core, 0x01000193)}`;
 }
 
-// v0.2（P1-1）：瞬时网络错误识别（stderr/stdout 特征）。命中才重试；4xx（标签不存在、
-// 422、404 等）不在列，不重试，保持既有停点路径。world.run 的 rejection（超时 / spawn
-// 失败 / 输出超限）一律按瞬时处理——幂等命令重试无害，发评论另有指纹查重兜底。
+// v0.3（P1-1）：瞬时网络错误识别。判定顺序是硬规则：① world.run 的 rejection（超时 /
+// spawn 失败 / 输出超限）一律按瞬时；② 退出码 0 一律不算失败——成功命令的 stdout 是
+// 合法业务数据（读 issue 全文可能含「Network」、提交号十六进制可能含「429」），是永久
+// 性误报源，绝不进匹配；③ 真实失败只看 stderr（失败时 stdout 一般为空）。命中才重试；
+// 4xx（标签不存在、422、404 等）不在列，不重试，保持既有停点路径。幂等命令重试无害，
+// 发评论另有指纹查重兜底。
 const TRANSIENT_MARKERS: string[] = [
   "eof",
   "timeout",
@@ -339,18 +374,20 @@ const TRANSIENT_MARKERS: string[] = [
   "temporarily",
   "aborted",
   "rate limit",
-  "429",
-  "http 5",
   "internal server error",
   "bad gateway",
   "service unavailable",
   "gateway timeout",
   "server error",
 ];
+// v0.3（P1-1）：数字型标记用词边界匹配——「429」不得命中提交号十六进制（5ff7bb9429…）、
+// 「5xx」不得命中端口 / 正文的偶然子串（\b 在字母数字两侧不成立，故 SHA 与端口号不命中）。
+const TRANSIENT_NUMERIC: RegExp[] = [/\b429\b/, /\bhttp 5\d\d\b/, /\b5\d\d\b/];
 function isTransientFailure(r: CmdOutcome): boolean {
   if (r.rejected) return true;
-  const hay = `${r.stderr}\n${r.stdout}`.toLowerCase();
-  return TRANSIENT_MARKERS.some((m) => hay.includes(m));
+  if (r.exitCode === 0) return false; // 退出码 0 一律不算失败（v0.3 P1-1）
+  const hay = r.stderr.toLowerCase(); // 只看 stderr（v0.3 P1-1）
+  return TRANSIENT_MARKERS.some((m) => hay.includes(m)) || TRANSIENT_NUMERIC.some((re) => re.test(hay));
 }
 function rulesReadHint(): string {
   return checkout === ""
@@ -456,6 +493,47 @@ function parseTailFields(body: string): Record<string, unknown> | null {
   const t = extractTail(body);
   if (t.json === null) return null;
   return tryParseFields(t.json);
+}
+
+// v0.3（P2-1）：剥掉正文里全部 <!--verdict …--> 块。subagent 可能把尾块输出在正文中间
+//（如编制员的改动说明之后），标记提取与 extractTail 只剥最后一个，剩下的会随评论发出，
+// 造成「一评两尾块」；发布前统一剥掉，每条评论只保留 postComment 追加的权威尾块。
+function stripVerdictBlocks(text: string): string {
+  return text.replace(/<!--verdict[\s\S]*?-->/g, "").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+// v0.3（P0-1）：把 unfixableNotes 按 UNFIXABLE_PREFIX 分成「真缺的必要要素」与「不影响
+// 开工的备注」——blocked 文案据此表述：备注不得写成「信息真缺」（v0.3 P2-2）。
+function splitChecklistNotes(notes: string[]): { necessary: string[]; plain: string[] } {
+  return {
+    necessary: notes.filter((n) => n.startsWith(UNFIXABLE_PREFIX)),
+    plain: notes.filter((n) => !n.startsWith(UNFIXABLE_PREFIX)),
+  };
+}
+
+// v0.3（P0-1）：S1 要素核对的首行裁决抽取——与尾块 elementsComplete 做一致性对账
+//（复用 gate 的模式：明文结论 + 尾块冗余副本，程序校验一致后才路由，见 acceptGate）。
+// 裁决行固定是回答第一行，故取全文第一个命中；「不齐备」在备选里排在「齐备」前，
+// 避免「要素不齐备」被匹配成「要素齐备」。
+function checklistPlainVerdict(body: string): string {
+  const m = body.match(/要素(不齐备|齐备)/);
+  return m === null ? "" : m[1];
+}
+// v0.3（P0-1）：首行裁决 ↔ 尾块字段的一致性——不一致不得路由（两个信号都不单独采信）；
+// elementsComplete=true 而 missing 非空属尾块内部自相矛盾，同样视为不一致。
+function checklistConsistent(plain: string, complete: boolean, missing: string[]): boolean {
+  if (complete && missing.length > 0) return false;
+  if (plain === "齐备") return complete && missing.length === 0;
+  if (plain === "不齐备") return !complete;
+  return false;
+}
+// v0.3（P0-1）：S1 三支路由，仅由已对账一致的 elementsComplete + missing 决定：
+// 齐备且无可打回缺失 → 通过（unfixableNotes 只作备注留痕，不拦）；有可补缺失 → 打回循环；
+// 不齐备且无可打回缺失（缺失全是补不了的必要要素，或核对列不出缺失）→ 真缺，blocked。
+function routeChecklistVerdict(complete: boolean, missing: string[]): "pass" | "revise" | "blocked" {
+  if (complete && missing.length === 0) return "pass";
+  if (missing.length > 0) return "revise";
+  return "blocked";
 }
 
 // 四层降级链（discussion #126 §5）：正则解析 → 原 agent 重问一次 → Flash 提取兜底 → 停。
@@ -671,7 +749,7 @@ async function withRetry(step: string, once: (label: string) => Promise<CmdOutco
   for (let attempt = 2; attempt <= CMD_RETRY_CAP; attempt++) {
     if (!isTransientFailure(result)) break;
     const backoff = RETRY_BACKOFF_SECONDS[attempt - 2];
-    log(`${step}：失败属瞬时错误（stderr 尾部：${result.stderr.slice(-160)}），退避 ${backoff} 秒后重试（第 ${attempt - 1}/${CMD_RETRY_CAP - 1} 次重试）`);
+    log(`${step}：失败属瞬时错误（退出码 ${result.exitCode}，stderr 尾部：${result.stderr.slice(-160)}），退避 ${backoff} 秒后重试（第 ${attempt - 1}/${CMD_RETRY_CAP - 1} 次重试）`);
     await runSleep(backoff);
     result = await once(`${step}（第 ${attempt - 1} 次重试）`);
   }
@@ -686,10 +764,14 @@ async function fetchIssue(): Promise<IssueData | null> {
   return parseIssueView(r.stdout);
 }
 async function postComment(titleLine: string, bodyText: string, modelId: string, tailJson: string | null): Promise<boolean> {
+  // v0.3（P2-1）：发布前剥掉 subagent 原样输出、留在正文里的 verdict 尾块——每条评论只
+  // 保留本函数在末尾追加的权威尾块，杜绝「一评两尾块」（机器解析取最后一块虽无功能错，
+  // 但人读混乱、协议污染）。
+  const clean = stripVerdictBlocks(bodyText);
   const lines: string[] = [
     titleLine,
     "",
-    bodyText,
+    clean,
     "",
     // P2-10：补齐 §6 三件套的「证据出处」位——本 workflow 的评论正文由判断节点
     // 只读取证后产出、程序原样发布，证据即评论正文本身。
@@ -833,6 +915,9 @@ function queueForTarget(target: string, isBug: boolean): Step[] {
 // ────────────────────────── subagent persona（角色＋判断标准＋只读约束＋尾块义务） ──────────────────────────
 const INTENT_SYSTEM = [
   "你是 issue 意图整理员。把提报内容整理成下游能用的意图摘要：只整理，不补写，不替提报人发明需求，不替维护者拍板。",
+  // v0.3（P2-3）：gaps 口径收紧——宽口径 gap 会被回填进 S1 生成无谓的「待补」节，
+  // 最终喂出误判（v0.2 实跑：拍板出处回链被当 gap，最终触发误判 blocked）。
+  "gaps 只列会挡住下游开工的缺口（协作规范 §4.2 本类型必要要素的缺口）；本类型要素表不要求的佐证（如 task 不要求拍板出处回链、非 discussion 转化件的拍板出处）不是缺口，不列进 gaps。",
   "只读工作：可以用只读命令（gh 读接口、git、cat 等），禁止执行任何 gh 写命令（评论/编辑/打标签），禁止创建、修改、删除任何文件。",
   "你的每次回答末尾必须有 <!--verdict ...--> 尾块，没有尾块视为未完成。如果任务无法完成或指令互相矛盾，如实说明并停下，不要编造。",
 ].join("");
@@ -846,6 +931,10 @@ const INTENT_CHECK_SYSTEM = [
 const BODY_WRITER_SYSTEM = [
   "你是 issue 正文编制员。把 issue 正文改写成「下游拿着就能开工、不回头问提报人」的版本。",
   "铁律：提报人原文必须完整保留——原样放入新正文最开头的 <details><summary>提报人原文（完整保留）</summary>……</details> 折叠块，不得删改、不得转写；你只在其后追加结构化章节。缺的信息如实标「待补」，绝不虚构；确实补不了的待补项，写明「无法从现有材料补齐」及具体理由。",
+  // v0.3（P1-3）：范围上限——v0.2 实跑里编制员给 task 新增了 bug 型才有的「验收口径
+  //（红转绿）」节并编造了原文没有的红基线断言（其核实材料根本不在读取白名单内）；
+  // ask 有禁令但没有可核查的边界，上游收紧比下游拦截便宜。
+  "范围上限：只按本类型的要素模板重排和补全——不新增模板以外的章节，不新增提报人原文没有的事实陈述；确需补充的可核事实必须给出出处（issue 原文、评论，或文件行号），给不出出处的删掉或如实标「待补」，绝不编造。",
   // v0.2（P1-4）：读取白名单——编制是重排既有文本，读取范围必须收敛，禁止全仓探索
   //（首版实跑里编制员烧掉 310 万 token 的另一半根因就是读取无界）。
   "读取白名单（只准读下列材料，其余一律不读）：① 两份规则文件（AGENTS.md 与协作规范.md）；② issue 本体（gh issue view 的正文与标签）；③ 任务指令里程序注入的材料；④ 仅当 issue 正文点名了具体文件路径时才可打开那些文件，至多 5 个。禁止全仓搜索（grep / rg / 目录漫游），禁止打开未点名的文件，禁止浏览目录结构。",
@@ -856,6 +945,10 @@ const BODY_WRITER_SYSTEM = [
 const CHECKLIST_SYSTEM = [
   "你是要素清单核对员，与编制者互不通气，只看给到的这份正文本身，不读 issue 的其他内容。",
   "逐项对照协作规范 §4.2 里该类型的必要要素，判定「下游拿着它开工是否还要回头问人」。宁可报缺，不可放水。",
+  // v0.3（P1-2）：范围上限——第 1 次要素核对实跑 vite＋全量锚点＋全仓 grep 烧掉 143 万
+  // token（占整轮约 68%）。核对员是唯一的质量闸，模型不降档（与编制员同档会共享盲区），
+  // 省钱从范围上省：默认只读静态核验。
+  "范围上限：只核必要要素是否齐备、能否让施工者不问人开工；对要素判定直接引用的行号锚点做抽查（至多 5 处，不逐条全核）；不实跑构建或工具链（实跑取证是复现环节的事）；发现编制员新增了提报人原文没有的事实陈述时，如实核验，核不实的判 ❌ 打回。",
   "只读工作：禁止执行任何 gh 写命令，禁止改任何文件。",
   "回答末尾必须有 <!--verdict ...--> 尾块，没有视为未完成。",
 ].join("");
@@ -913,14 +1006,17 @@ const persistentPlanner = agent("方案编制者", { system: PLANNER_SYSTEM, mod
 const leadReviewer = agent("方案评审员", { system: LEAD_REVIEWER_SYSTEM, model: MREF.compose });
 
 // ────────────────────────── ask 文本构造 ──────────────────────────
-function intentAsk(): string {
+function intentAsk(issueType: string): string {
   return [
     `整理 ${repo}#${issueRef} 的提报意图。`,
     "",
     `1. 读现行规则（与本题相关的条目以其为准）：${rulesReadHint()}`,
     `2. 读提报原文与评论：gh issue view ${issueRef} -R ${repo} --json body,labels,comments`,
     "3. 输出意图摘要：提报人想要什么、动机缘由、验收口径（若正文有）、边界（若正文有）、当前缺什么。",
-    "4. 不发明提报人没写的内容；缺失项如实列进 gaps（没有就空数组）。",
+    // v0.3（P2-3）：gaps 口径收紧——只列会挡住下游开工的必要要素缺口；本类型要素表
+    // 不要求的佐证不是缺口（v0.2 实跑：task 被喂了「拍板出处回链」gap → 生成无谓的
+    // 「待补」节 → 两次核对处理它 → 最终触发 P0-1 误判 blocked）。
+    `4. 不发明提报人没写的内容；gaps 只列会挡住下游开工的缺口——协作规范 §4.2 里 ${issueType} 对应行的必要要素缺口，且缺了下游开工就得回头问人；本类型要素表不要求的佐证（例如 task 不要求拍板出处回链）不是缺口，不列进 gaps。没有就空数组。`,
     "",
     "回答结构：先给摘要正文（Markdown），最末尾原样输出尾块（尖括号替换为实际值）：",
     "<!--verdict",
@@ -957,7 +1053,7 @@ function bodyWriteAsk(gapsText: string): string {
     "4. 新正文结构：",
     "   a) 最开头放 <details><summary>提报人原文（完整保留）</summary>……</details>，当前正文逐字放入，不得删改；",
     "   b) 其后按 §4.2 该类型必要要素逐节写：bug 要有「期望 vs 实际」「复现步骤」（S2 会照它实跑，步骤要能直接开跑）「测试先行策略」「验收口径（红转绿）」；feature 要有「目标与缘由」「逐条可判定的验收标准」「边界（不做什么）」「取舍点预告」；task 要有「做什么＋一句验收」；",
-    "   c) 提报人没写的信息不得编造；要素缺只能如实标「待补」。",
+    "   c) 范围上限（P1-3）：只按本类型的要素模板重排和补全，不新增模板以外的章节；不新增提报人原文没有的事实陈述；确需补充的可核事实必须给出出处（issue 原文、评论，或文件行号）——给不出出处的删掉或如实标「待补」，绝不编造；",
     "5. 输出格式（顺序固定）：先给一段改动说明（将随评论发出：补了什么、哪些待补）；然后单独一行输出 " +
       BODY_BEGIN +
       "，紧接完整新正文，再单独一行输出 " +
@@ -994,17 +1090,34 @@ function checklistAsk(newBody: string, issueType: string): string {
     newBody,
     "",
     `1. 先读现行规则，取协作规范 §4.2 中 ${issueType} 对应行的必要要素：${rulesReadHint()}`,
-    // v0.2（P2-5）：「待补」不再一律算缺失——编制员已声明无法补齐且理由成立的单列，
-    // 程序据此把「信息真缺」直接转 blocked，不再烧满 3 轮全量重写（前缀字面量与
-    // UNFIXABLE_PREFIX 常量保持一字不差）。
-    "2. 逐项给出 ✅/❌ 与正文位置；❌ 写清缺什么。标「待补」的要素算缺失；但编制员已在该要素处写明「无法从现有材料补齐」及具体理由、且你判断理由成立（所需信息确实不在 issue 正文、评论与程序注入材料里）的待补项，不算缺失，改以「待补·不可补：<要素>——<理由摘要>」开头写进 missing。除此之外的「待补」一律算缺失。",
-    "3. 提报人原文折叠块不算要素正文，只算保留的原始材料。",
-    "回答第一行必须是裁决行：要素齐备（成立）或 要素不齐备（不成立，P0——缺必要要素即挡下游开工，按协作规范 §5 动作语义必修再审）。",
-    "回答结构：裁决行之后先给逐项核对说明，missing 里每条以「P0：」开头，最末尾原样输出尾块：",
+    // v0.3（P1-2）：核对范围上限——第 1 次要素核对实跑 vite＋全量锚点＋全仓 grep 烧掉
+    // 143 万 token（占整轮约 68%）；模型保持 GLM-5.4$high 不降档，省钱从范围上省。
+    "2. 核对范围上限：只核必要要素是否齐备、能否让施工者不问人开工；对要素判定直接引用的行号锚点做抽查（至多 5 处，不逐条全核）；不实跑构建或工具链（实跑取证是复现环节 S2 的事）；发现编制员新增了提报人原文没有的事实陈述时，如实核验，核不实的把该要素判 ❌ 进 missing。",
+    // v0.3（P0-1）：三字段含义互斥——旧协议「不算缺失却写进 missing」自相矛盾，同一份
+    // 正文两次核对能作出两种都合规的裁决，程序按 missing 路由就会走错分支。只有「使
+    // 要素不齐备、且编制员还能补上」的才进 missing；补不了的进 unfixableNotes（必要
+    // 要素加 UNFIXABLE_PREFIX 前缀「必要要素：」，字面量与该常量保持一字不差）。
+    "3. 三个尾块字段含义互斥，不得混用：",
+    "   - missing：使本类型必要要素不齐备、且编制员还能从 issue 评论或程序注入材料补上的缺失——每条写清缺什么、建议从哪补。只有这些进 missing；必要要素全部齐备时为 []。",
+    "   - unfixableNotes：编制员已在该要素处写明「无法从现有材料补齐」及具体理由、且你判断理由成立（所需信息确实不在 issue 正文、评论与程序注入材料里）的待补项——只进这里，不算缺失、不进 missing。其中属于必要要素的（补不了即真缺）以「必要要素：」开头；不属于必要要素、不影响开工的（如佐证回链）直接写。",
+    "   - elementsComplete：本类型必要要素是否齐备。true 当且仅当 missing 为 [] 且没有以「必要要素：」开头的 unfixableNotes。",
+    "4. 提报人原文折叠块不算要素正文，只算保留的原始材料。",
+    "回答第一行必须是裁决行，且必须与 elementsComplete 一致：要素齐备（成立）或 要素不齐备（不成立，P0——缺必要要素即挡下游开工，按协作规范 §5 动作语义必修再审）。",
+    "回答结构：裁决行之后先给逐项核对说明，最末尾原样输出尾块：",
     "<!--verdict",
-    '{"missing": ["<缺失要素及一句话说明>", "..."]}',
+    '{"elementsComplete": <true|false>, "missing": ["<缺失要素及一句话说明>", "..."], "unfixableNotes": ["<必要要素：…｜备注内容>", "..."]}',
     "-->",
-    "全部齐备时 missing 为 []。",
+    "没有对应内容时数组为 []。",
+  ].join("\n");
+}
+// v0.3（P0-1）：首行裁决与尾块不一致时的定向重问（与 gateRetryAsk 同型）——只改一致
+// 性问题，不重新核对、不改变结论；仍不一致则由 acceptChecklist 返回 null 走停止路径。
+function checklistRetryAsk(problem: string): string {
+  return [
+    "你上一条要素核对回答未通过程序一致性校验：",
+    problem,
+    "",
+    "请只修正首行裁决与尾块的一致性：不要重新核对、不改变你已核实的结论，按核对的真实结论把首行裁决行与尾块改成一致——首行「要素齐备（成立）」当且仅当 elementsComplete=true 且 missing 为空；首行「要素不齐备（不成立，P0…）」当且仅当 elementsComplete=false。重新完整输出一次（裁决行 + 核对说明 + 尾块三字段）。",
   ].join("\n");
 }
 function reproAsk(workDir: string, usedCheckout: boolean): string {
@@ -1242,6 +1355,47 @@ async function acceptGate(
   return null;
 }
 
+// v0.3（P0-1）：S1 要素核对结果的程序校验——镜像 acceptGate：先经 obtainFields 拿三字段
+// 尾块（内部已含四层降级链），再对「首行裁决 ↔ elementsComplete（及 missing 为空）」做
+// 一致性校验；不一致定向重问一次，仍不一致返回 null（由调用方停止上报），不得只凭首行
+// 或尾块单一信号路由——这正是 v0.2 误判 blocked 事故本可拦住的最后一道闸。
+async function acceptChecklist(
+  holder: Agent,
+  firstRaw: string,
+  extractorName: string,
+): Promise<ChecklistAccepted | null> {
+  let raw = firstRaw;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    // 提取兜底 agent 名带 attempt 序号：两次 obtainFields 各自降级到第 3 层时不会重名
+    const got = await obtainFields(
+      holder,
+      raw,
+      [
+        { key: "elementsComplete", kind: "bool" },
+        { key: "missing", kind: "strlist" },
+        { key: "unfixableNotes", kind: "strlist" },
+      ],
+      `${extractorName}-第${attempt}次`,
+    );
+    if (got === null) return null;
+    const complete = fieldBoolOr(got.fields, "elementsComplete", true);
+    const missing = readStringArray(got.fields["missing"]);
+    const notes = readStringArray(got.fields["unfixableNotes"]);
+    const plain = checklistPlainVerdict(got.body);
+    if (checklistConsistent(plain, complete, missing)) {
+      return { complete, missing, unfixableNotes: notes, body: got.body, json: got.json };
+    }
+    if (attempt === 0) {
+      const problem =
+        plain === ""
+          ? "没有读到首行裁决行（回答第一行必须是「要素齐备（成立）」或「要素不齐备（不成立，P0…）」）。"
+          : `首行裁决（${plain}）与尾块对不上：elementsComplete=${complete}，missing ${missing.length === 0 ? "为空" : `${missing.length} 条`}——「齐备」当且仅当 elementsComplete=true 且 missing 为空。`;
+      raw = await holder.ask<string>(checklistRetryAsk(problem));
+    }
+  }
+  return null;
+}
+
 // ────────────────────────── 停点与出口 ──────────────────────────
 function attemptsSummary(): string {
   const backParts: string[] = [];
@@ -1305,12 +1459,18 @@ function stopExternal(reason: string): Record<string, unknown> {
   };
 }
 async function enterBlocked(reason: string, lines: string[], activeModel: string, currentLabel: string): Promise<Record<string, unknown>> {
+  // v0.3（P2-2）：与 stopWithNotice 统一口径——写明 issue 现停在 status:blocked、谁来
+  // 解除、解除后从哪个状态续跑。列表标记（- 前缀）统一由本函数负责，调用方传裸文本行
+  //（此前调用方自带缩进前缀、本函数再加一层，渲染成「-   - 」双重前缀）。
   const body = [
-    "issue-to-ready workflow 触发护栏，置为 status:blocked。原因与证据：",
+    "issue-to-ready workflow 触发护栏，已把 issue 置为 status:blocked。原因与证据：",
     "",
     ...lines.map((l) => `- ${l}`),
     "",
-    "解除条件与回退点由维护者拍板；本条为情况说明。",
+    "当前停在：status:blocked（本次运行止于该状态）。",
+    `解除方式：由维护者或提报人解除——按上述回退点处理完后，把标签改回 status:${currentLabel}。`,
+    `续跑方式：改回 status:${currentLabel} 后重跑本 workflow——入口按 issue 真实标签断点切入，已完成的环节不会重做。`,
+    "本条为情况说明，不请求动作；blocked 仅用于工作单元卡死（协作规范 §4.1），解除是外部事件。",
   ].join("\n");
   const posted = await postComment("【情况说明】issue-to-ready 置为 blocked", body, activeModel, null);
   if (!posted) log("blocked 说明评论发布失败");
@@ -1549,7 +1709,7 @@ while (queue.length > 0) {
     // A1 意图整理（全新）
     intentSeq += 1;
     const a1 = agent(`意图整理员-${intentSeq}`, { system: INTENT_SYSTEM, model: MREF.flash });
-    const a1Raw = await a1.ask<string>(intentAsk());
+    const a1Raw = await a1.ask<string>(intentAsk(issueType));
     extractSeq += 1;
     const got1 = await obtainFields(a1, a1Raw, [
       { key: "intentClear", kind: "bool" },
@@ -1708,50 +1868,73 @@ while (queue.length > 0) {
       const c2 = agent(`要素清单核对员-${checkSeq}`, { system: CHECKLIST_SYSTEM, model: MREF.compose });
       const c2Raw = await c2.ask<string>(checklistAsk(bodyText, issueType));
       extractSeq += 1;
-      const gotC2 = await obtainFields(c2, c2Raw, [{ key: "missing", kind: "strlist" }], `要素核对-verdict提取-${checkSeq}`);
+      // v0.3（P0-1）：三字段协议 {elementsComplete, missing, unfixableNotes}——先经
+      // acceptChecklist 做首行裁决 ↔ 尾块一致性对账（复用 acceptGate 模式），对账一致
+      // 后才按 routeChecklistVerdict 三支路由，不得只凭单一信号路由。修掉 v0.2 P2-5
+      // 的误判：只看 missing 数组（不看 elementsComplete、不看首行裁决），把要素齐备、
+      // missing 全为待补备注的 issue 置成了 blocked。
+      const gotC2 = await acceptChecklist(c2, c2Raw, `要素核对-verdict提取-${checkSeq}`);
       if (gotC2 === null) {
-        return await stopWithNotice("【情况说明】issue-to-ready 停止：S1 要素核对的 verdict 无法解析", ["四层降级链走完仍拿不到 {missing}"], MODELS.compose);
+        return await stopWithNotice(
+          "【情况说明】issue-to-ready 停止：S1 要素核对的 verdict 无法解析或首行与尾块不一致",
+          ["三字段尾块（elementsComplete / missing / unfixableNotes）经四层降级链仍拿不到，或首行裁决与尾块经定向重问仍不一致——两个信号都不单独采信"],
+          MODELS.compose,
+        );
       }
-      // P2-5：把「编制员声明无法补齐且核对成立」的待补项与可修缺失分开——前者打回也
-      // 没有材料可补，全部缺失都是这类时直接转 blocked 等补料，不再烧满 3 轮活锁。
-      const missingAll = readStringArray(gotC2.fields["missing"]);
-      const unfixable = missingAll.filter((m) => m.startsWith(UNFIXABLE_PREFIX));
-      const missing = missingAll.filter((m) => !m.startsWith(UNFIXABLE_PREFIX));
-      if (!(await postComment(`【方案审核】要素清单核对（S1·第 ${s1Round} 次）`, gotC2.body, MODELS.compose, gotC2.json))) {
+      const route = routeChecklistVerdict(gotC2.complete, gotC2.missing);
+      // v0.3（P0-1/P2-2）：unfixableNotes 原样写进核对评论的备注区——不丢、也不拦；
+      // 真缺（「必要要素：」前缀）与备注在这里分开，备注不会被写成「信息真缺」。
+      const notes = splitChecklistNotes(gotC2.unfixableNotes);
+      const noteBlock =
+        gotC2.unfixableNotes.length === 0
+          ? ""
+          : [
+              "",
+              "程序备注（非阻断，不影响要素齐备判定与状态推进）——编制员声明无法从现有材料补齐、且本次核对确认理由成立的待补项：",
+              ...gotC2.unfixableNotes.map((n) => `- ${n}`),
+            ].join("\n");
+      if (!(await postComment(`【方案审核】要素清单核对（S1·第 ${s1Round} 次）`, gotC2.body + noteBlock, MODELS.compose, gotC2.json))) {
         return await stopWithNotice("【情况说明】issue-to-ready 停止：S1 核对评论发布失败", ["gh issue comment 退出码非 0"], MODELS.compose);
       }
-      if (missing.length === 0) {
-        if (unfixable.length > 0) {
-          return await enterBlocked(
-            "S1 要素核对：缺失项全部为编制员声明无法补齐且核对成立的待补项（信息真缺，打回无材料可补）",
-            [
-              "不可补要素（以最新一条【方案审核】要素清单核对评论为准）：",
-              ...unfixable.map((m) => `  - ${m}`),
-              "回退点：由提报人/维护者补齐这些信息（评论或正文）后，从 status:" + currentLabel + " 重跑",
-            ],
-            MODELS.compose,
-            currentLabel,
-          );
-        }
+      if (route === "pass") {
         s1Fails = 0;
         break;
       }
+      if (route === "blocked") {
+        // 真缺：必要要素补不了（或核对列不出可打回的缺失），打回无材料可补——
+        // 等提报人或维护者（协作规范 §4.1 blocked 的「等拍板」支）。备注只留痕，
+        // 不得写成「信息真缺」。
+        return await enterBlocked(
+          notes.necessary.length > 0
+            ? "S1 要素核对：必要要素存在编制员无法补齐的真缺（打回无材料可补，等提报人或维护者补料）"
+            : "S1 要素核对：核对判定必要要素不齐备，但列不出可打回编制员补的缺失项（真缺，等提报人或维护者）",
+          [
+            "明细以 issue 上最新一条【方案审核】要素清单核对评论为准。",
+            ...notes.necessary,
+            ...notes.plain.map((n) => `待补备注（非缺失，不拦）：${n}`),
+            `回退点：由提报人/维护者补齐必要要素（评论或正文）后，从 status:${currentLabel} 重跑`,
+          ],
+          MODELS.compose,
+          currentLabel,
+        );
+      }
+      // route === "revise"：沿用打回循环（同题 3 败转 blocked）
       s1Fails += 1;
       if (s1Fails >= HANDLER_FAIL_CAP) {
         return await enterBlocked(
           `S1 要素清单连续 ${s1Fails} 轮核对未通过（同题 ${HANDLER_FAIL_CAP} 败护栏）`,
           [
-            "缺失要素：",
-            ...missing.map((m) => `  - ${m}`),
-            ...(unfixable.length > 0 ? ["另有编制员声明不可补的待补项（见最新一条核对评论）：", ...unfixable.map((m) => `  - ${m}`)] : []),
+            "缺失要素（可补，打回未收敛）：",
+            ...gotC2.missing,
+            ...(gotC2.unfixableNotes.length > 0 ? ["另有编制员声明不可补的待补备注（非缺失，见最新一条核对评论）：", ...gotC2.unfixableNotes] : []),
             "回退点：issue 上最新一条【方案审核】要素清单核对评论（缺失清单）——按它补齐正文后，从 status:" + currentLabel + " 重跑",
           ],
           MODELS.compose,
           currentLabel,
         );
       }
-      log(`S1 第 ${s1Fails} 次核对未通过（缺失 ${missing.length} 项），打回编制员`);
-      pendingMissing = missing;
+      log(`S1 第 ${s1Fails} 次核对未通过（缺失 ${gotC2.missing.length} 项），打回编制员`);
+      pendingMissing = gotC2.missing;
     }
     if (!(await moveToHead())) {
       return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", [`clarifying → 下一状态迁移被 gh 拒绝`], MODELS.compose);
