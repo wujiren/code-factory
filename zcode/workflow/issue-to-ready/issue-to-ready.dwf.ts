@@ -1,8 +1,6 @@
 /* zcode-workflow
-name: issue-to-ready
 description: 把 GitHub issue 按仓库协作规范的状态机从任意合法状态推进到 status:ready——意图整理与独立核对（S0）、正文补全与要素核对（S1）、bug 复现实跑（S2）、方案编制（S3）、分级评审与修订循环（S4⇄S5）、gate 流程检查（S6），全程留痕于 issue 评论与标签；判断节点只产「丰富正文＋机器尾块」，状态迁移全部由程序执行。适用于共用该状态机的仓库（essay-product / essay-bulk / essay_to_video）。
 whenToUse: 当用户要求「把某个 issue 推进到 ready」「跑 issue-to-ready」「按状态机自动推进 issue」并给出仓库与 issue 编号时使用；只做 issue 阶段（S0–S7），不施工、不开 PR、不改代码、绝不发【拍板记录】。
-scope: global
 args:
   repo:
     type: string
