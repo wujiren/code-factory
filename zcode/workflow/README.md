@@ -12,4 +12,26 @@
 
 | workflow | 用途 | 状态 |
 | --- | --- | --- |
-| [`issue-to-ready`](./issue-to-ready/README.md) | 把 GitHub issue 按仓库协作规范的状态机从任意合法状态推进到 `status:ready` | v0.1 首版，尚未经 workflow 编译器与实跑验证 |
+| [`issue-to-ready`](./issue-to-ready/README.md) | 把 GitHub issue 按仓库协作规范的状态机从任意合法状态推进到 `status:ready` | v0.2（按第 1 轮独立检查修订），尚未经 workflow 编译器与实跑验证 |
+
+## 记录放哪
+
+过程记录分四类、各归各位，便于后期维护：
+
+1. **脚本缺陷与改法**：记在本仓库 PR 的逐条回应表和提交信息里（每条发现一行：编号 / 等级 / 处置 / 理由）。
+2. **长期有效的结论**（设计取舍、契约踩坑）：记在本 README 的「编写契约与踩坑（实测）」小节——下一版编写脚本前先读它，不要靠回忆重踩。
+3. **每轮实施记录、独立检查的分级发现、达标结论**：记在 wujiren/essay-product 的 [discussion #126](https://github.com/wujiren/essay-product/discussions/126)（实施→独立检查→修订的循环协议见帖内第 2 条评论）。
+4. **版本脉络**：各脚本 README 的版本记录表逐版写「改了什么 / 为什么 / 对应 PR / 对应检查评论链接」，与本目录的记录互链。
+
+## 编写契约与踩坑（实测）
+
+以下均为本仓库 workflow 实测确认的事实，编写与修订脚本前逐条对照（契约全文以 ZCode bundled skill `dynamic-workflows` 的 SKILL.md §8 / §13 / §16 为准）：
+
+1. **文件头元数据块**：以 `path` 提交的脚本文件，头部 `/* zcode-workflow` 块不认 `name` 和 `scope`（报 `invalid_metadata: Unrecognized keys`）。文件块里只留 `description`、`whenToUse`、`args`。
+2. **修订带参数的脚本**：`AmendWorkflow` 不带参数——修订后新运行的 `args` 是空的。带参数的脚本重跑必须用 `CreateWorkflow` 的 `path` + `args`（每次要用户确认）。
+3. **`world.run` 的第一个参数必须是编译期字面量**：每个命令一个包装器（如 `runGh` / `runGit` / `runRm`）；接收命令名参数的通用包装器（`world.run(cmd, argv)`）会让首编译被拒。
+4. **`agent()` 的 `model` 只能是模型 id 字面量，或 `model("…")` 表产生的 ModelRef**；用普通字符串常量表间接引用不行。若同时维护「评论署名用的字符串表」和「agent() 用的引用表」，两张表的 id 必须同步。
+5. **`gh issue view --json` 返回的 `state` 是大写**（`OPEN`），REST 接口才是小写。比较前先归一化（`toLowerCase`），否则入口校验直接拒绝合法 issue。
+6. **GitHub GraphQL 连接会间歇性 `EOF`**：读取和幂等写入（标签迁移、正文写入）要按错误类别重试（幂等命令退避重试、非瞬时 4xx 不重试）；发评论非幂等，重试前先按评论正文末尾的隐藏内容指纹取回评论查重，防止重复发（issue-to-ready v0.2 的修法，见其 README「瞬时网络错误」护栏行）。
+7. **workflow 工具的注册时机**：只有用户发送以 `/workflow` 开头的消息后才注册；子 agent 不能启动 workflow（CreateWorkflow 等），只能由主会话启动。
+8. **排查成本和耗时看运行记录**（`GetWorkflowRun`）：里面有每个 subagent 的 token 数、步数和各阶段耗时，不用另加埋点。
