@@ -89,6 +89,23 @@ args:
 // - P2-8 S4 评审每次全量扫 issue 评论找最新方案：S3/S5 发布点改 postCommentCapture 存
 //   latestPlanUrl，reviewAsk 注入「评审对象：〈评论链接〉」（取不到再自行扫描）。
 //
+// v0.5 调度方热修（2026-12-11，标签迁移非原子事故——essay-product #148/#130 一度没有
+// 任何 status 标签，调度方已用 REST 手动修复）：
+// - 事故根因：gh issue edit 的 --add-label/--remove-label 在 gh 2.106 服务端是两个并发的
+//   GraphQL mutation（pkg/cmd/pr/shared/editable.go / editable_http.go 的 UpdateIssue，
+//   源码注释「Labels are updated through discrete mutations…」），当晚加标签侧撞 GitHub
+//   服务端错误（「GraphQL: Something went wrong while executing…」）、摘标签侧已成功。
+// - 迁移改「先加、确认、再摘、终检」全走 REST（POST labels 幂等 → 读回确认新标签在 →
+//   DELETE labels/<URL 编码旧名>〔404 按已摘掉〕→ 读回终检恰好一个 status:* 且为目标），
+//   失败不回滚、返回结构化结果（失败步 / stderr 尾部 / 读回标签）——最坏也是新旧标签并存。
+// - TRANSIENT_MARKERS 补「something went wrong」（GitHub 通用服务端错误措辞，今晚的报错
+//   进入重试而非直接停）；4xx 参数错误（422 / 404 / 标签不存在）不放宽。
+// - 迁移失败的停止说明统一走 stopOnMoveFailure：失败步、stderr 尾部、读回的真实标签；
+//   「当前停在」只取读回结果，读不回就写「读不到真实标签」。enterBlocked 与 S3 拆分通报
+//   改先迁移后发说明、按读回结果措辞。
+// - 入口：issue 上同时存在 ≥2 个 status:* 标签（迁移中断的中间态）整批列出并停；
+//   ready 短路只在恰好一个 status 标签且为 ready 时生效。
+//
 // v0.4（按第 1 轮独立检查第 3 次尝试修订，essay-common #18#discussioncomment-20280720）：
 // - P1-1 S1 三字段协议的互斥整体落进程序：elementsComplete=true 而 unfixableNotes 含
 //   「必要要素：」前缀的自相矛盾尾块（v0.3 的对账只看首行↔complete↔missing，该形态会被
@@ -518,6 +535,11 @@ function contentFingerprint(core: string): string {
 // 性误报源，绝不进匹配；③ 真实失败只看 stderr（失败时 stdout 一般为空）。命中才重试；
 // 4xx（标签不存在、422、404 等）不在列，不重试，保持既有停点路径。幂等命令重试无害，
 // 发评论另有指纹查重兜底。
+// v0.5 热修（2026-12-10 事故②）：GitHub 的通用服务端错误措辞「Something went wrong
+// while executing …」也是瞬时——当晚 GraphQL 加标签接口报这句，gh 以退出码非 0 收场，
+// 旧标记表认不出、直接判永久失败不重试，是迁移半途搁浅的诱因之一。措辞取 GitHub 服务
+// 端错误的固定短语；4xx 参数错误（Validation Failed / Not Found / HTTP 422、404）不
+// 含这些短语，不会被放宽成瞬时。
 const TRANSIENT_MARKERS: string[] = [
   "eof",
   "timeout",
@@ -537,6 +559,7 @@ const TRANSIENT_MARKERS: string[] = [
   "service unavailable",
   "gateway timeout",
   "server error",
+  "something went wrong",
 ];
 // v0.3（P1-1）：数字型标记用词边界匹配——「429」不得命中提交号十六进制（5ff7bb9429…）、
 // 「5xx」不得命中端口 / 正文的偶然子串（\b 在字母数字两侧不成立，故 SHA 与端口号不命中）。
@@ -1183,12 +1206,115 @@ async function postCommentCapture(titleLine: string, bodyText: string, modelId: 
 async function postComment(titleLine: string, bodyText: string, modelId: string, tailJson: string | null): Promise<boolean> {
   return (await postCommentCapture(titleLine, bodyText, modelId, tailJson)) !== "";
 }
-async function moveStatus(fromStatus: string, toStatus: string): Promise<boolean> {
-  const argv: string[] = ["issue", "edit", issueRef, "-R", repo, "--add-label", `status:${toStatus}`];
-  if (fromStatus !== "" && fromStatus !== toStatus) argv.push("--remove-label", `status:${fromStatus}`);
-  // v0.2（P1-1）：标签迁移幂等（同一迁移重复执行结果不变），瞬时错误按命令层重试
-  const r = await withRetry("迁移状态标签", (label) => runGh(label, argv));
-  return r.exitCode === 0;
+// ────────────────────────── 标签迁移（v0.5 热修：先加、确认、再摘，全走 REST） ──────────────────────────
+// 事故（2026-12-10，essay-product #148/#130）：gh issue edit 用一条命令同时加新标签、摘旧
+// 标签，但 gh 2.106 在服务端把两者作为两个并发的 GraphQL mutation 发出
+//（pkg/cmd/pr/shared/editable.go / editable_http.go 的 UpdateIssue，源码注释：「Labels are
+// updated through discrete mutations to avoid having to replace the entire list of labels」）。
+// 当晚加标签侧撞上 GitHub 服务端错误、摘标签侧已成功——issue 落进「没有任何 status 标签」
+// 的非法态。迁移改为 REST 四步：加（幂等）→ 确认读回 → 摘（仅确认通过后）→ 终检读回；
+// 失败不回滚（回滚同样是写），最坏也只是新旧两个 status 标签并存，绝不再出现「一个都没有」。
+interface MoveStatusResult {
+  ok: boolean;
+  from: string;
+  to: string;
+  failedStep: string; // ok 时为空串；形如「加 status:ready（POST labels）」
+  stderrTail: string; // 失败那一步的 gh stderr 尾部（约 500 字符）
+  labels: string[]; // 最近一次成功读回的 issue 真实标签（从未读到时为 []）
+  labelsRead: boolean; // 是否成功读回过真实标签
+}
+// REST 路径与参数的构造是纯函数（进自测名单）：标签名里的冒号等字符在 URL 路径段里必须
+// 编码（status:proposal → status%3Aproposal）；POST 的标签值走表单字段，不编码。
+function encodeLabelPath(label: string): string {
+  return encodeURIComponent(label);
+}
+function addLabelArgv(repo: string, num: number, label: string): string[] {
+  return ["api", "-X", "POST", `repos/${repo}/issues/${num}/labels`, "-f", `labels[]=${label}`];
+}
+// 读回走 issue 本体的 labels 字段（--jq 每行一个名字）——专用 /labels 端点默认每页 30 条，
+// issue 本体带全量标签，不漏页。
+function issueLabelsArgv(repo: string, num: number): string[] {
+  return ["api", `repos/${repo}/issues/${num}`, "--jq", ".labels[].name"];
+}
+function removeLabelArgv(repo: string, num: number, label: string): string[] {
+  return ["api", "-X", "DELETE", `repos/${repo}/issues/${num}/labels/${encodeLabelPath(label)}`];
+}
+function parseLabelNames(stdout: string): string[] {
+  return stdout
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l !== "");
+}
+// issue 上全部 status:* 标签（按序）——入口用它判「零个 / 恰一个 / 多个并存」。
+function statusLabelsOf(labels: string[]): string[] {
+  return labels.filter((l) => l.startsWith("status:"));
+}
+// 终检：恰好一个 status:* 标签且就是目标，才算迁移成功。
+function finalStatusCheck(labels: string[], toStatus: string): boolean {
+  const sts = statusLabelsOf(labels);
+  return sts.length === 1 && sts[0] === `status:${toStatus}`;
+}
+// 「加成功才摘」的决策：from 为空（首次打标签）或 from 等于 to（重打同一标签）都不摘。
+function shouldRemoveOldLabel(fromStatus: string, toStatus: string): boolean {
+  return fromStatus !== "" && fromStatus !== toStatus;
+}
+// 摘旧标签时旧标签本就不在（已被人工摘掉 / 上次中断残留），REST 返回 404——按「已经摘掉」
+// 处理，不算失败。只豁免 404 / Not Found，422 等参数错误不豁免。
+function removedLabelAbsent(stderr: string): boolean {
+  const hay = stderr.toLowerCase();
+  return hay.includes("404") || hay.includes("not found");
+}
+// 「当前停在」的如实表述——只按读回的真实标签说话，读不回就明说（v0.5 热修：迁移失败的
+// 停止说明不再用脚本自己的认知冒充现状）。
+function realStatusLabel(res: MoveStatusResult): string {
+  if (!res.labelsRead) return "读不到真实标签（读回失败）";
+  const sts = statusLabelsOf(res.labels);
+  if (sts.length === 0) return "没有 status 标签（读回为空）";
+  if (sts.length > 1) return `多个 status 标签并存（${sts.join("、")}）`;
+  return sts[0];
+}
+async function readIssueLabelsStep(purpose: string): Promise<{ readOk: boolean; labels: string[]; stderrTail: string }> {
+  const argv = issueLabelsArgv(repo, issueNum);
+  const r = await withRetry(`读回 issue 标签（${purpose}）`, (label) => runGh(label, argv));
+  if (r.exitCode !== 0) return { readOk: false, labels: [], stderrTail: r.stderr.slice(-500) };
+  return { readOk: true, labels: parseLabelNames(r.stdout), stderrTail: "" };
+}
+// v0.5 热修：迁移四步走。①加（REST POST labels；对已存在的标签幂等）；②确认——读回真实
+// 标签，新标签必须在；③摘（REST DELETE labels/<URL 编码旧名>；仅当 from 非空、≠to 且上一步
+// 确认通过；404 按已摘掉处理）；④终检——再读回，恰好一个 status:* 且就是目标才算成功。
+// 每步经 withRetry（瞬时错误退避重试，GitHub 服务端错误「Something went wrong」在列）；
+// 任何一步最终失败不回滚，返回结构化结果（失败步、stderr 尾部、读回的真实标签）。
+async function moveStatus(fromStatus: string, toStatus: string): Promise<MoveStatusResult> {
+  const toLabel = `status:${toStatus}`;
+  const fromLabel = `status:${fromStatus}`;
+  // ① 加
+  const addArgv = addLabelArgv(repo, issueNum, toLabel);
+  const add = await withRetry(`迁移状态标签·加 ${toLabel}`, (label) => runGh(label, addArgv));
+  if (add.exitCode !== 0) {
+    return { ok: false, from: fromStatus, to: toStatus, failedStep: `加 ${toLabel}（POST labels）`, stderrTail: add.stderr.slice(-500), labels: [], labelsRead: false };
+  }
+  // ② 确认：读回真实标签，新标签必须在
+  const confirmR = await readIssueLabelsStep(`确认 ${toLabel} 已在`);
+  if (!confirmR.readOk || !confirmR.labels.includes(toLabel)) {
+    return { ok: false, from: fromStatus, to: toStatus, failedStep: `确认 ${toLabel} 已在（读回）`, stderrTail: confirmR.stderrTail, labels: confirmR.labels, labelsRead: confirmR.readOk };
+  }
+  // ③ 摘：只有 from 非空、≠to、且确认通过才摘
+  if (shouldRemoveOldLabel(fromStatus, toStatus)) {
+    const rmArgv = removeLabelArgv(repo, issueNum, fromLabel);
+    const rm = await withRetry(`迁移状态标签·摘 ${fromLabel}`, (label) => runGh(label, rmArgv));
+    if (rm.exitCode !== 0 && !removedLabelAbsent(rm.stderr)) {
+      return { ok: false, from: fromStatus, to: toStatus, failedStep: `摘 ${fromLabel}（DELETE labels/<名>）`, stderrTail: rm.stderr.slice(-500), labels: confirmR.labels, labelsRead: true };
+    }
+  }
+  // ④ 终检：恰好一个 status:* 标签且就是目标
+  const finalR = await readIssueLabelsStep("终检");
+  if (!finalR.readOk) {
+    return { ok: false, from: fromStatus, to: toStatus, failedStep: "终检读回", stderrTail: finalR.stderrTail, labels: confirmR.labels, labelsRead: true };
+  }
+  if (!finalStatusCheck(finalR.labels, toStatus)) {
+    return { ok: false, from: fromStatus, to: toStatus, failedStep: `终检（issue 上应恰好一个 status:* 标签且为 ${toLabel}）`, stderrTail: "", labels: finalR.labels, labelsRead: true };
+  }
+  return { ok: true, from: fromStatus, to: toStatus, failedStep: "", stderrTail: "", labels: finalR.labels, labelsRead: true };
 }
 // v0.2（P1-1）：S1 正文写入（幂等）——先落临时文件（保险带：失败时【情况说明】给出路径，
 // 人工可从该文件恢复），再用 --body-file 写入；瞬时网络错误按命令层重试。
@@ -2205,9 +2331,12 @@ function notCoveredLines(): string[] {
     "评审与方案内容的判断质量由各节点的独立上下文与 live 规则文件保证，脚本不做二次事实复核",
   ];
 }
-async function stopWithNotice(title: string, lines: string[], activeModel: string): Promise<Record<string, unknown>> {
+async function stopWithNotice(title: string, lines: string[], activeModel: string, realStatusNote: string = ""): Promise<Record<string, unknown>> {
   // v0.2（P2-1）：每条停止说明统一写明「当前停在哪个状态、修好后怎么续跑」——
   // 与 capStop / enterBlocked 口径一致，不再只有命令与 stderr。
+  // v0.5 热修：realStatusNote 非空时（标签迁移失败路径）「当前停在」只按读回的 issue
+  // 真实标签说话（2026-12-10 事故③：迁移失败后「当前停在」取自脚本自己的认知，与
+  // issue 真实标签不符）；读不回真实标签时如实写「读不到真实标签」。
   // 复核补丁（缺口 4）：停点是运行的终态——对本次运行 S2 涉及过的外部数据根补一次改动
   // 核查（复现 ask 返回后立刻做的那次查不到「复现员忘停服务」的后续写入）。未授权根有
   // 改动在停止说明里醒目列出文件清单（程序不回滚）；授权根的改动如实附上；核查超时/
@@ -2224,6 +2353,14 @@ async function stopWithNotice(title: string, lines: string[], activeModel: strin
           `数据安全警告：下列未授权数据根在复现窗口内出现改动（共 ${finAudit.unauthorizedChanged.length} 项）——程序不回滚，请人工核查文件清单（见上）并评估是否需要恢复：`,
           ...finAudit.unauthorizedChanged.map((s) => `- ${s}`),
         ];
+  const statusLine =
+    realStatusNote === ""
+      ? `当前停在：status:${currentLabel}（本次运行止于该状态，标签未再变动）。`
+      : `当前停在（读自 issue 真实标签）：${realStatusNote}——标签迁移未完成，以读回为准。`;
+  const resumeLine =
+    realStatusNote === ""
+      ? `续跑方式：修复后直接重跑本 workflow 即可——入口按 issue 真实标签（status:${currentLabel}）断点切入，已完成的环节不会重做；本次失败丢弃的中间产物（若有）会按该状态的处理流程重新生成。`
+      : `续跑方式：先按上面读回的真实标签人工核对/归一（如需要），再直接重跑本 workflow——入口按 issue 真实标签断点切入，已完成的环节不会重做。`;
   const body = [
     "issue-to-ready workflow 在此停止。原因与证据：",
     "",
@@ -2231,8 +2368,8 @@ async function stopWithNotice(title: string, lines: string[], activeModel: strin
     ...(auditNoteLines.length > 0 ? ["", ...auditNoteLines] : []),
     ...(unauthWarnLines.length > 0 ? ["", ...unauthWarnLines] : []),
     "",
-    `当前停在：status:${currentLabel}（本次运行止于该状态，标签未再变动）。`,
-    `续跑方式：修复后直接重跑本 workflow 即可——入口按 issue 真实标签（status:${currentLabel}）断点切入，已完成的环节不会重做；本次失败丢弃的中间产物（若有）会按该状态的处理流程重新生成。`,
+    statusLine,
+    resumeLine,
     "本条为情况说明，不请求动作；后续由维护者决定。",
   ].join("\n");
   const posted = await postComment(title, body, activeModel, null);
@@ -2253,6 +2390,21 @@ async function stopWithNotice(title: string, lines: string[], activeModel: strin
     verified: verifiedLines(),
     notCovered: notCoveredLines(),
   };
+}
+// v0.5 热修：标签迁移失败的停止说明统一出口（原先十来处各写一句「迁移被 gh 拒绝」，且
+// 「当前停在」取自脚本自己的认知）。如实写明：失败在哪一步、stderr 尾部、读回的真实标签；
+// 「当前停在」只取读回结果，读不回来就写「读不到真实标签」。程序不回滚（回滚同样是写）。
+async function stopOnMoveFailure(res: MoveStatusResult, activeModel: string): Promise<Record<string, unknown>> {
+  return await stopWithNotice(
+    "【情况说明】issue-to-ready 停止：标签迁移失败",
+    [
+      `status:${res.from} → status:${res.to} 在「${res.failedStep}」一步最终失败（含重试）。程序不回滚（回滚同样是写操作）：迁移为「先加、确认、再摘」，失败最坏是新旧两个 status 标签并存，不会出现没有 status 标签的中间态。`,
+      `gh stderr 尾部：${res.stderrTail === "" ? "（空）" : res.stderrTail}`,
+      `读回的 issue 真实标签：${res.labelsRead ? (res.labels.length === 0 ? "（空，无任何标签）" : res.labels.join("、")) : "读不到真实标签（读回失败）"}`,
+    ],
+    activeModel,
+    realStatusLabel(res),
+  );
 }
 function stopExternal(reason: string): Record<string, unknown> {
   log(`外部状态变化，停止：${reason}`);
@@ -2286,33 +2438,52 @@ async function enterBlocked(reason: string, lines: string[], activeModel: string
           `数据安全警告：下列未授权数据根在复现窗口内出现改动（共 ${finAudit.unauthorizedChanged.length} 项）——程序不回滚，请人工核查文件清单（见上）并评估是否需要恢复：`,
           ...finAudit.unauthorizedChanged.map((s) => `- ${s}`),
         ];
+  // v0.5 热修：先迁移、后发说明——迁移结果按读回的真实标签说话，评论不再先斩后奏地
+  // 声称「已置为 blocked」。迁移失败时说明里写明失败步、stderr 尾部与读回标签，请人工补。
+  const movedRes = await moveStatus(currentLabel, "blocked");
+  const blockedSet = movedRes.ok;
+  if (blockedSet) log(`${repo}#${issueRef}：status:${currentLabel} → status:blocked`);
+  else
+    log(
+      `打 status:blocked 失败——失败在「${movedRes.failedStep}」；stderr 尾部：${movedRes.stderrTail}；读回标签：${movedRes.labelsRead ? movedRes.labels.join("、") : "读不到真实标签"}。issue 未置成 blocked，请人工处理`,
+    );
+  const headLine = blockedSet
+    ? "issue-to-ready workflow 触发护栏，已把 issue 置为 status:blocked。原因与证据："
+    : `issue-to-ready workflow 触发护栏，但打 status:blocked 失败——issue 仍在真实标签上，需人工补打。原因与证据：`;
+  const statusLine = blockedSet
+    ? "当前停在：status:blocked（本次运行止于该状态）。"
+    : `当前停在（读自 issue 真实标签）：${realStatusLabel(movedRes)}——打 blocked 未完成。`;
+  const releaseLine = blockedSet
+    ? `解除方式：由维护者或提报人解除——按上述回退点处理完后，把标签改回 status:${currentLabel}。`
+    : "解除方式：无需解除（blocked 未打上）——请人工把标签补成 status:blocked 或确认现状后，按上述回退点处理。";
   const body = [
-    "issue-to-ready workflow 触发护栏，已把 issue 置为 status:blocked。原因与证据：",
+    headLine,
     "",
     ...lines.map((l) => `- ${l}`),
+    ...(blockedSet ? [] : [`- 打 blocked 失败在「${movedRes.failedStep}」；gh stderr 尾部：${movedRes.stderrTail === "" ? "（空）" : movedRes.stderrTail}`]),
     ...(auditNoteLines.length > 0 ? ["", ...auditNoteLines] : []),
     ...(unauthWarnLines.length > 0 ? ["", ...unauthWarnLines] : []),
     "",
-    "当前停在：status:blocked（本次运行止于该状态）。",
-    `解除方式：由维护者或提报人解除——按上述回退点处理完后，把标签改回 status:${currentLabel}。`,
-    `续跑方式：改回 status:${currentLabel} 后重跑本 workflow——入口按 issue 真实标签断点切入，已完成的环节不会重做。`,
+    statusLine,
+    releaseLine,
+    `续跑方式：确认真实标签后重跑本 workflow——入口按 issue 真实标签断点切入，已完成的环节不会重做。`,
     "本条为情况说明，不请求动作；blocked 仅用于工作单元卡死（协作规范 §4.1），解除是外部事件。",
   ].join("\n");
   const posted = await postComment("【情况说明】issue-to-ready 置为 blocked", body, activeModel, null);
   if (!posted) log("blocked 说明评论发布失败");
-  const moved = await moveStatus(currentLabel, "blocked");
-  if (!moved) log(`打 status:blocked 失败（当前 status:${currentLabel}），请人工处理`);
-  else log(`${repo}#${issueRef}：status:${currentLabel} → status:blocked`);
   const warnSuffix =
     finAudit.unauthorizedChanged.length === 0
       ? ""
       : `；数据安全警告：未授权数据根在复现窗口内出现改动（${finAudit.unauthorizedChanged.length} 项，文件清单见 blocked 说明评论，程序不回滚）`;
+  const trueStatus = blockedSet ? "blocked" : movedRes.labelsRead && statusLabelsOf(movedRes.labels).length === 1 ? statusOf(movedRes.labels) : "";
   report({ event: "blocked", issue: issueNum, repo, reason });
   return {
-    conclusion: `${repo}#${issueNum} 已按护栏置为 status:blocked：${reason}${warnSuffix}`,
+    conclusion: blockedSet
+      ? `${repo}#${issueNum} 已按护栏置为 status:blocked：${reason}${warnSuffix}`
+      : `${repo}#${issueNum} 触发护栏，但打 status:blocked 失败（${movedRes.failedStep}），标签现状见情况说明评论：${reason}${warnSuffix}`,
     issue: issueNum,
     repo,
-    finalStatus: "blocked",
+    finalStatus: blockedSet ? "blocked" : trueStatus === "" ? "标签现状不明（见情况说明）" : trueStatus,
     reason,
     attempts: attemptsSummary(),
     verified: verifiedLines(),
@@ -2336,6 +2507,9 @@ if (first === null) {
 }
 
 const entryStatus = statusOf(first.labels);
+// v0.5 热修（2026-12-10 事故后遗）：issue 上同时存在两个及以上 status:* 标签是迁移被中断
+// 的中间态——必须整批列出并停（取「碰巧排第一」的那个会把中间态当正常切入）。
+const entryStatusLabels = statusLabelsOf(first.labels);
 const issueType = typeOf(first.labels);
 const isBug = issueType === "bug";
 const entryProblems: string[] = [];
@@ -2346,13 +2520,20 @@ if (OLD_LABELS.some((l) => first.labels.includes(l))) {
   entryProblems.push("带存量旧标签 needs-info / needs-decision（建议映射：needs-info≈S0/S1，needs-decision≈方案已成待拍板；由维护者分诊，脚本不自动换）");
 }
 if (entryStatus === "") entryProblems.push("缺少 status:* 标签");
+else if (entryStatusLabels.length > 1) {
+  entryProblems.push(
+    `同时存在 ${entryStatusLabels.length} 个 status:* 标签（${entryStatusLabels.join("、")}）——上次迁移可能被中断在中间态；人工归一成一个 status:* 后才能切入`,
+  );
+}
 else if (entryStatus === "reproducing" && issueType !== "bug") {
   // P1-2：type × status 交叉校验——reproducing 是 bug 专属（协作规范 §4.1 / §4.4）
   entryProblems.push(`组合非法：status:reproducing 是 bug 专属（协作规范 §4.1/§4.4），type:${issueType} 不能处于 reproducing`);
 }
 if (entryStatus === "in-progress") entryProblems.push("已是 status:in-progress（已有人在做，接手判定见协作规范 §10）");
 if (entryStatus === "blocked") entryProblems.push("已是 status:blocked（解除是外部事件，workflow 不代决）");
-if (entryStatus === "ready") {
+// v0.5 热修：ready 短路只在「恰好一个 status 标签且为 ready」时生效——多标签并存（其中一个
+// 恰是 ready）是非法中间态，走上方入口问题停点，不得按「无事可做」放行。
+if (entryStatus === "ready" && entryStatusLabels.length === 1) {
   log(`${repo}#${issueRef} 已是 status:ready，无事可做`);
   report({ event: "noop", issue: issueNum, repo, status: "ready" });
   return {
@@ -2456,9 +2637,9 @@ if (transferTask && entryStatus !== "new" && entryStatus !== "clarifying") {
   if (!notePosted) {
     return await stopWithNotice("【情况说明】issue-to-ready 停止：转办 task 直达说明评论发布失败", ["gh issue comment 退出码非 0 或 world.run 被拒"], MODELS.flash);
   }
-  const moved = await moveStatus(entryStatus, "ready");
-  if (!moved) {
-    return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", [`status:${entryStatus} → status:ready 迁移被 gh 拒绝（status 标签可能不存在）`], MODELS.flash);
+  const movedRes = await moveStatus(entryStatus, "ready");
+  if (!movedRes.ok) {
+    return await stopOnMoveFailure(movedRes, MODELS.flash);
   }
   log(`${repo}#${issueRef}：status:${entryStatus} → status:ready（转办 task §7 档一）`);
   report({ event: "ready", issue: issueNum, repo, via: "transfer-task", from: entryStatus });
@@ -2536,21 +2717,22 @@ if (entryStatus !== "new") {
   }
 }
 
-// 标签迁移统一走队列头：label 恒等于「正在处理的状态」。
-async function moveToHead(): Promise<boolean> {
+// 标签迁移统一走队列头：label 恒等于「正在处理的状态」。v0.5 热修起返回结构化结果，
+// 失败由调用点统一经 stopOnMoveFailure 收场（说明里带失败步、stderr 尾部与读回标签）。
+async function moveToHead(): Promise<MoveStatusResult> {
   const head = queue[0];
   const to = head === undefined ? "ready" : statusOfStep(head);
-  if (to === currentLabel) return true;
+  if (to === currentLabel) return { ok: true, from: currentLabel, to, failedStep: "", stderrTail: "", labels: [], labelsRead: false };
   const from = currentLabel;
-  const okM = await moveStatus(from, to);
-  if (okM) {
+  const res = await moveStatus(from, to);
+  if (res.ok) {
     log(`${repo}#${issueRef}：status:${from} → status:${to}`);
     report({ event: "transition", issue: issueNum, repo, from, to });
     currentLabel = to;
   } else {
-    log(`标签迁移失败：status:${from} → status:${to}（gh 退出码非 0，标签可能不存在）`);
+    log(`标签迁移失败：status:${from} → status:${to}——失败在「${res.failedStep}」；stderr 尾部：${res.stderrTail}；读回标签：${res.labelsRead ? res.labels.join("、") : "读不到真实标签"}`);
   }
-  return okM;
+  return res;
 }
 
 // ────────────────────────── 调度循环（硬上限 STEP_CAP 步） ──────────────────────────
@@ -2649,9 +2831,8 @@ while (queue.length > 0) {
       gapsList.push("- （S0 独立核对判定意图摘要与提报原文不一致，明细见 issue 上最新一条【方案审核】意图一致性核对评论，请按提报原文改正，不要沿用被指认有误的整理摘要）");
     }
     s1GapsText = gapsList.join("\n");
-    if (!(await moveToHead())) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", [`new → clarifying 迁移被 gh 拒绝（status 标签可能不存在）`], MODELS.flash);
-    }
+    const mvS0 = await moveToHead();
+    if (!mvS0.ok) return await stopOnMoveFailure(mvS0, MODELS.flash);
   } else if (step === "S1") {
     phase("补全 issue 正文并核对要素");
     // v0.2（P1-4）：编制员模型按类型分档——task/chore/docs 用 Flash$high（重排既有文本），
@@ -2846,9 +3027,8 @@ while (queue.length > 0) {
       log(`S1 第 ${s1Fails} 次核对未通过（缺失 ${gotC2.missing.length} 项），打回编制员`);
       pendingMissing = gotC2.missing;
     }
-    if (!(await moveToHead())) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", [`clarifying → 下一状态迁移被 gh 拒绝`], MODELS.compose);
-    }
+    const mvS1 = await moveToHead();
+    if (!mvS1.ok) return await stopOnMoveFailure(mvS1, MODELS.compose);
     if (transferTask) {
       // 转办 task 三字段齐备（入口已程序校验）：免 S3–S6 直达 ready（协作规范 §7 档一）
       report({ event: "ready", issue: issueNum, repo, via: "transfer-task" });
@@ -3140,9 +3320,8 @@ while (queue.length > 0) {
       }
       if (reproduced) {
         s2Fails = 0;
-        if (!(await moveToHead())) {
-          return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", ["reproducing → proposal 迁移被 gh 拒绝"], MODELS.flash);
-        }
+        const mvReproP = await moveToHead();
+        if (!mvReproP.ok) return await stopOnMoveFailure(mvReproP, MODELS.flash);
       } else {
         // 复现不了 ≠ 没有 bug：附差异退回 S1 补信息（协作规范 §4.4）
         s2Fails += 1;
@@ -3157,9 +3336,8 @@ while (queue.length > 0) {
         lastReviewBody = "";
         queue.unshift("S1");
         s1GapsText = `S2 复现失败退回（第 ${s2Fails} 次）：复现步骤跑不通，差异明细见 issue 上最新【执行处置】复现实跑评论。请据此补全正文的复现步骤与环境信息（提报人原文块保持完整保留）。`;
-        if (!(await moveToHead())) {
-          return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", ["reproducing → clarifying 迁移被 gh 拒绝"], MODELS.flash);
-        }
+        const mvReproC = await moveToHead();
+        if (!mvReproC.ok) return await stopOnMoveFailure(mvReproC, MODELS.flash);
       }
     } finally {
       // 复核补丁（缺口 1）：S2 的单点收尾——先删复现沙箱（安全校验，失败只记日志），
@@ -3224,32 +3402,46 @@ while (queue.length > 0) {
       }
       latestPlanUrl = planUrl;
       const planId = commentIdOfUrl(planUrl);
+      // v0.5 热修：先迁移、后发通报——打 blocked 的结果按读回的真实标签说话，评论不再
+      // 先斩后奏地声称「已打 blocked」（迁移失败时列失败步、stderr 尾部与读回标签）。
+      const movedRes = await moveStatus(currentLabel, "blocked");
+      const blockedSet = movedRes.ok;
+      if (blockedSet) log(`${repo}#${issueRef}：status:${currentLabel} → status:blocked（拆分等拍板）`);
+      else
+        log(
+          `打 status:blocked 失败——失败在「${movedRes.failedStep}」；stderr 尾部：${movedRes.stderrTail}；读回标签：${movedRes.labelsRead ? movedRes.labels.join("、") : "读不到真实标签"}。issue 未置成 blocked，请人工处理`,
+        );
       const noticePosted = await postComment(
         "【情况说明】issue-to-ready：方案检出需拆分，建议拆分",
         [
-          "编制者判断该 issue 一个 PR 做不完。本 workflow 不自动拆分；已按规范打 status:blocked（等拍板，协作规范 §4.4：父 issue 打 blocked，子 task 各自走完整状态机）。",
+          blockedSet
+            ? "编制者判断该 issue 一个 PR 做不完。本 workflow 不自动拆分；已按规范打 status:blocked（等拍板，协作规范 §4.4：父 issue 打 blocked，子 task 各自走完整状态机）。"
+            : `编制者判断该 issue 一个 PR 做不完。本 workflow 不自动拆分；但打 status:blocked 失败（失败在「${movedRes.failedStep}」；gh stderr 尾部：${movedRes.stderrTail === "" ? "（空）" : movedRes.stderrTail}）——需人工补打（协作规范 §4.4：父 issue 打 blocked，子 task 各自走完整状态机）。`,
           "",
           `方案全文见上一条【方案编制】施工方案 v${planVersion}（S3）评论：${planUrl}${planId === "" ? "" : `（评论 id ${planId}）`}。`,
           "",
-          "当前停在：status:blocked（本次运行止于该状态）。",
-          `解除方式：由维护者拍板拆分方式（子 task / 正式 issue）并落实拆分；拍板后把标签改回 status:${currentLabel}。`,
+          blockedSet ? "当前停在：status:blocked（本次运行止于该状态）。" : `当前停在（读自 issue 真实标签）：${realStatusLabel(movedRes)}——打 blocked 未完成。`,
+          blockedSet
+            ? `解除方式：由维护者拍板拆分方式（子 task / 正式 issue）并落实拆分；拍板后把标签改回 status:${currentLabel}。`
+            : "解除方式：无需解除（blocked 未打上）——请人工补打 status:blocked 或确认现状后，按回退点处理。",
           "回退点：本条【情况说明】与其上一条方案评论（拆分拍板后按它们推进）。",
-          `续跑方式：改回 status:${currentLabel} 后重跑本 workflow——S3 会重新编制方案（不是直接复用旧方案进入评审），但程序会把 issue 上已有的方案评论与其后的拍板记录注入编制指令：在它们的基础上编制，拍板记录优先于旧方案。`,
+          blockedSet
+            ? `续跑方式：改回 status:${currentLabel} 后重跑本 workflow——S3 会重新编制方案（不是直接复用旧方案进入评审），但程序会把 issue 上已有的方案评论与其后的拍板记录注入编制指令：在它们的基础上编制，拍板记录优先于旧方案。`
+            : `续跑方式：确认真实标签后重跑本 workflow——S3 会重新编制方案（不是直接复用旧方案进入评审），但程序会把 issue 上已有的方案评论与其后的拍板记录注入编制指令：在它们的基础上编制，拍板记录优先于旧方案。`,
           "本条为情况说明，不请求动作；blocked 仅用于工作单元卡死（协作规范 §4.1），解除是外部事件。",
         ].join("\n"),
         MODELS.plan,
         null,
       );
       if (!noticePosted) log("拆分通报评论发布失败");
-      const moved = await moveStatus(currentLabel, "blocked");
-      if (!moved) log(`打 status:blocked 失败（当前 status:${currentLabel}），请人工处理`);
-      else log(`${repo}#${issueRef}：status:${currentLabel} → status:blocked（拆分等拍板）`);
       report({ event: "blocked", issue: issueNum, repo, reason: "S3 检出一个 PR 做不完，建议拆分" });
       return {
-        conclusion: `${repo}#${issueRef} 的方案编制检出「一个 PR 做不完」：方案全文已挂【方案编制】评论发出（含 verdict 尾块），另发【情况说明】建议拆分并打 status:blocked（不自动拆，等维护者拍板）。`,
+        conclusion: blockedSet
+          ? `${repo}#${issueRef} 的方案编制检出「一个 PR 做不完」：方案全文已挂【方案编制】评论发出（含 verdict 尾块），另发【情况说明】建议拆分并打 status:blocked（不自动拆，等维护者拍板）。`
+          : `${repo}#${issueRef} 的方案编制检出「一个 PR 做不完」：方案全文已挂【方案编制】评论发出，另发【情况说明】建议拆分；但打 status:blocked 失败（${movedRes.failedStep}），标签现状见情况说明评论。`,
         issue: issueNum,
         repo,
-        finalStatus: "blocked",
+        finalStatus: blockedSet ? "blocked" : movedRes.labelsRead && statusLabelsOf(movedRes.labels).length === 1 ? statusOf(movedRes.labels) : "标签现状不明（见情况说明）",
         reason: "S3 检出需拆分（不自动拆），等维护者拍板",
         attempts: attemptsSummary(),
         verified: verifiedLines(),
@@ -3264,9 +3456,8 @@ while (queue.length > 0) {
       return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案评论发布失败", ["gh issue comment 退出码非 0"], MODELS.plan);
     }
     latestPlanUrl = planUrlS3;
-    if (!(await moveToHead())) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", ["proposal → proposal-review 迁移被 gh 拒绝"], MODELS.plan);
-    }
+    const mvS3 = await moveToHead();
+    if (!mvS3.ok) return await stopOnMoveFailure(mvS3, MODELS.plan);
   } else if (step === "S4") {
     phase("评审方案");
     if (steps > STEP_CAP) return await capStop(MODELS.compose);
@@ -3353,15 +3544,13 @@ while (queue.length > 0) {
           currentLabel,
         );
       }
-      if (!(await moveToHead())) {
-        return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", ["proposal-review → gate 迁移被 gh 拒绝"], MODELS.compose);
-      }
+      const mvGate = await moveToHead();
+      if (!mvGate.ok) return await stopOnMoveFailure(mvGate, MODELS.compose);
     } else {
       // 纯计数终止的对面：有 P0/P1 → S5 修订后必再审
       queue.unshift("S5");
-      if (!(await moveToHead())) {
-        return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", ["proposal-review → proposal-revising 迁移被 gh 拒绝"], MODELS.compose);
-      }
+      const mvRevise = await moveToHead();
+      if (!mvRevise.ok) return await stopOnMoveFailure(mvRevise, MODELS.compose);
     }
   } else if (step === "S5") {
     phase("按评审意见修订方案");
@@ -3411,9 +3600,8 @@ while (queue.length > 0) {
     }
     // P1 必修必再审：修订后回 S4
     queue.unshift("S4");
-    if (!(await moveToHead())) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", ["proposal-revising → proposal-review 迁移被 gh 拒绝"], MODELS.plan);
-    }
+    const mvBack = await moveToHead();
+    if (!mvBack.ok) return await stopOnMoveFailure(mvBack, MODELS.plan);
   } else if (step === "S6") {
     phase("gate 流程检查");
     if (steps > STEP_CAP) return await capStop(MODELS.flash);
@@ -3525,9 +3713,8 @@ while (queue.length > 0) {
       for (const s of queueForTarget(target, isBug)) queue.push(s);
       log(`gate 打回 status:${target}（第 ${count} 次），新队列 ${queue.join(" → ")}`);
     }
-    if (!(await moveToHead())) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", [accepted.kind === "pass" ? "gate → ready 迁移被 gh 拒绝" : `gate → 回退目标迁移被 gh 拒绝`], MODELS.flash);
-    }
+    const mvExit = await moveToHead();
+    if (!mvExit.ok) return await stopOnMoveFailure(mvExit, MODELS.flash);
     if (accepted.kind === "pass") {
       // 复核补丁（缺口 4）：到达 ready 是运行的终态——对本次运行 S2 涉及过的外部数据根
       // 补一次改动核查（复现员忘停服务时的后续写入由这里兜住）。发现未授权根有改动在
