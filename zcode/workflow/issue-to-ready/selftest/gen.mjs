@@ -30,6 +30,11 @@ const NAMES = [
   "MarkedPayload",
   "FoldCheck",
   "CmdOutcome",
+  "GateUnvalidated",
+  "EnvEntry",
+  "DataRoot",
+  "LandingRow",
+  "LandingCheck",
   // 常量
   "ALL_TYPES",
   "ENTRY_STATUSES",
@@ -73,6 +78,8 @@ const NAMES = [
   "queueForTarget",
   "gatePlainVerdict",
   "checkGateRefs",
+  "refSegmentHits",
+  "ticksOutsideChecklist",
   "checklistPlainVerdict",
   "checklistConsistent",
   "routeChecklistVerdict",
@@ -85,6 +92,17 @@ const NAMES = [
   "splitRerunRef",
   "intentReviseAsk",
   "gateEnumProblem",
+  "gateRetryAsk",
+  // v0.5：P0-1 数据根守卫 / P1-3 拍板回填 / P2-3 续号
+  "parseEnvEntries",
+  "externalDataRoots",
+  "parseLandingTable",
+  "landingTableProblems",
+  "dataRootsAskBlock",
+  "reproRetryAsk",
+  "maxPatternNumber",
+  "latestPlanComment",
+  "planPendingDecisionFromComment",
 ];
 
 // snippet 禁用的 facade 成员（EvalWorkflowSnippet 里它们不存在，见 SKILL.md §16.6）。
