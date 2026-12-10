@@ -1,7 +1,7 @@
 // cases.ts —— 实跑前自测的样例与断言（由 gen.mjs 拼进 snippet 末尾；上方是被抽取的纯声明）。
-// 样例分 11 组，对应独立检查（essay-common #18#discussioncomment-20278758）的「可测性清单」
-// 与第 1 轮独立检查第 3 次尝试（discussioncomment-20280720）的修订清单；
-// 标「事故样例」的直接取自 v0.1 / v0.2 / v0.3 实跑暴露的回归，实跑前先拦。
+// 样例分 13 组，对应独立检查（essay-common #18#discussioncomment-20278758）的「可测性清单」、
+// 第 1 轮独立检查第 3/4 次尝试的修订清单与第 4 次尝试后调度方复核（PR #8 评论 7591042015）
+// 的 4 处缺口补丁；标「事故样例」的直接取自 v0.1–v0.5 实跑暴露的回归，实跑前先拦。
 
 // ────────────────────────── 断言器 ──────────────────────────
 const failures: string[] = [];
@@ -336,24 +336,35 @@ const envEntries12 = parseEnvEntries(envText12);
 eq("v05/P0-1 env解析条数", envEntries12.length, 5);
 eq("v05/P0-1 env解析去引号", (envEntries12[1] ?? { value: "" }).value, "/data/backups");
 eq("v05/P0-1 env跳过注释与空行", (envEntries12[0] ?? { key: "" }).key, "ESSAY_DATA_DIR");
-const exists12 = { "/data/deploy": true, "/data/backups": true, "/data/absent": false };
-const roots12 = externalDataRoots(envEntries12, "/work/checkout", exists12, ["/data/deploy"]);
-eq("v05/P0-1 外部数据根只含检出外且存在的目录", roots12.length, 2);
+const stats12 = {
+  "/data/deploy": { real: "/data/deploy", isDir: true },
+  "/data/backups": { real: "/data/backups", isDir: true },
+  "/data/absent": { real: "", isDir: false },
+};
+// 复核补丁（缺口 3）：判定对 realpath 结果做；不存在的路径也算外部根（服务可能新建并写入）
+const roots12 = externalDataRoots(envEntries12, "/work/checkout", "/work/checkout", stats12, ["/data/deploy"]);
+eq("v05/P0-1 外部数据根：检出外已存在与不存在的都入列", roots12.length, 3);
 isTrue(
   "v05/P0-1 授权白名单前缀命中",
   (roots12.find((r) => r.key === "ESSAY_DATA_DIR") ?? { authorized: false }).authorized === true &&
     (roots12.find((r) => r.key === "DB_BACKUP_DIR") ?? { authorized: true }).authorized === false,
   "列入 allowDataRoots 的根 authorized=true，否则 false",
 );
+isTrue(
+  "v05/P0-1 不存在的根带 exists=false 且路径用解析值",
+  (roots12.find((r) => r.key === "MISSING_DIR") ?? { exists: true, path: "" }).exists === false &&
+    (roots12.find((r) => r.key === "MISSING_DIR") ?? { path: "" }).path === "/data/absent",
+  "不存在的路径求不了 realpath，按解析出的绝对路径入列",
+);
 eq(
   "v05/P0-1 检出内目录不算外部",
-  externalDataRoots(parseEnvEntries("DATA_DIR=/work/checkout/data"), "/work/checkout", { "/work/checkout/data": true }, []).length,
+  externalDataRoots(parseEnvEntries("DATA_DIR=/work/checkout/data"), "/work/checkout", "/work/checkout", { "/work/checkout/data": { real: "/work/checkout/data", isDir: true } }, []).length,
   0,
 );
 // 落点表解析与程序校验（「不能只靠提示词」——缺表/违规/缺阳性对照都不接受结论）
 const roots12b: DataRoot[] = [
-  { key: "ESSAY_DATA_DIR", path: "/data/deploy", authorized: false },
-  { key: "DB_BACKUP_DIR", path: "/data/backups", authorized: true },
+  { key: "ESSAY_DATA_DIR", path: "/data/deploy", raw: "/data/deploy", exists: true, authorized: false },
+  { key: "DB_BACKUP_DIR", path: "/data/backups", raw: "/data/backups", exists: true, authorized: true },
 ];
 const tableOk12 = [
   "数据根落点表：",
@@ -386,8 +397,8 @@ isTrue(
 const checkD = landingTableProblems(
   "- ESSAY_DATA_DIR｜原值：/data/deploy｜实际：/data/deploy\n- DB_BACKUP_DIR｜原值：/data/backups｜实际：/data/backups",
   [
-    { key: "ESSAY_DATA_DIR", path: "/data/deploy", authorized: true },
-    { key: "DB_BACKUP_DIR", path: "/data/backups", authorized: true },
+    { key: "ESSAY_DATA_DIR", path: "/data/deploy", raw: "/data/deploy", exists: true, authorized: true },
+    { key: "DB_BACKUP_DIR", path: "/data/backups", raw: "/data/backups", exists: true, authorized: true },
   ],
   "",
   true,
@@ -466,6 +477,105 @@ const seqComments12: IssueCommentData[] = [
 eq("v05/P2-3 方案版本续号取最大", maxPatternNumber(seqComments12, /【方案编制】(?:施工方案|方案修订) v(\d+)/), 2);
 eq("v05/P2-3 评审轮次续号取最大", maxPatternNumber(seqComments12, /【方案审核】方案评审（第 (\d+) 轮）/), 2);
 eq("v05/P2-3 无命中返回0", maxPatternNumber([{ body: "无标题评论", url: "u" }], /【方案编制】(?:施工方案|方案修订) v(\d+)/), 0);
+
+// ────────────────────────── 第 13 组：v0.5 复核补丁（调度方 PR #8 复核发现的 4 处缺口） ──────────────────────────
+// 缺口 3：export 前缀与行内注释的解析（此前漏判时守卫整体无声——少解析一个键就少设防一条）
+const envText13 = [
+  "# 注释行",
+  "",
+  "export ESSAY_DATA_DIR=/data/deploy",
+  'DB_BACKUP_DIR="/data/backups" # 行内注释',
+  "CORPUS_DIR_A=./corpus",
+  "TOKEN_WITH_HASH=abc#def",
+  'QUOTED_HASH="/data/a # b" # 注释',
+  "exportX=notexport",
+  "PORT=3126",
+].join("\n");
+const envEntries13 = parseEnvEntries(envText13);
+eq("v05r/env 解析条数（export/行内注释/引号内#都算）", envEntries13.length, 7);
+eq("v05r/env export前缀剥离", envEntries13.find((e) => e.key === "ESSAY_DATA_DIR")?.value, "/data/deploy");
+eq("v05r/env 行内注释剥到行尾", envEntries13.find((e) => e.key === "DB_BACKUP_DIR")?.value, "/data/backups");
+eq("v05r/env 引号内#不剥", envEntries13.find((e) => e.key === "QUOTED_HASH")?.value, "/data/a # b");
+eq("v05r/env 非空白紧贴的#属于值", envEntries13.find((e) => e.key === "TOKEN_WITH_HASH")?.value, "abc#def");
+eq("v05r/env 非export前缀不剥", envEntries13.find((e) => e.key === "exportX")?.value, "notexport");
+// 缺口 3：相对路径与经符号链接指到检出外的判定（realpath 结果用数据形式喂给纯函数，样例不做 IO）
+eq("v05r/像路径判定 数字值不像路径", looksLikePathValue("3126"), false);
+eq("v05r/像路径判定 绝对/相对/含分隔符都算", looksLikePathValue("/x") && looksLikePathValue("./corpus") && looksLikePathValue("../out") && looksLikePathValue("data/x"), true);
+eq("v05r/候选 相对路径相对检出解析", envPathCandidate("./data", "/w/c"), "/w/c/data");
+eq("v05r/候选 .. 穿越检出目录", envPathCandidate("../outside", "/w/c"), "/w/outside");
+eq("v05r/候选 绝对路径归一去尾斜杠", envPathCandidate("/data/deploy/", "/w/c"), "/data/deploy");
+eq("v05r/候选 空值返回空", envPathCandidate("", "/w/c"), "");
+eq("v05r/字面归一 折叠叠斜杠与点段", normalizePosixPath("/w/c//./data"), "/w/c/data");
+eq("v05r/字面归一 解析 ..", normalizePosixPath("/w/c/../evil"), "/w/evil");
+const entries13: EnvEntry[] = [
+  { key: "VIA_LINK", value: "/w/c/deploy" }, // 检出内符号链接 → 指到检出外的数据目录
+  { key: "INSIDE", value: "/w/c/data" },
+  { key: "ABSENT", value: "/datas/absent" }, // 当前不存在——服务可能新建并写入
+  { key: "REL_OUT", value: "../out" }, // 相对路径指到检出外
+  { key: "REL_IN", value: "./data" }, // 相对路径落在检出内
+];
+const stats13 = {
+  "/w/c/deploy": { real: "/datas/deploy", isDir: true },
+  "/w/c/data": { real: "/w/c/data", isDir: true },
+  "/datas/absent": { real: "", isDir: false },
+  "/w/out": { real: "", isDir: false },
+};
+const roots13 = externalDataRoots(entries13, "/w/c", "/w/c", stats13, ["/datas/deploy"]);
+eq("v05r/外部根 经链接/不存在/相对指外都入列", roots13.length, 3);
+isTrue(
+  "v05r/外部根 符号链接判到检出外且授权命中解析后路径",
+  (roots13.find((r) => r.key === "VIA_LINK") ?? { path: "", authorized: false, exists: false }).path === "/datas/deploy" &&
+    (roots13.find((r) => r.key === "VIA_LINK") ?? { authorized: false }).authorized === true &&
+    (roots13.find((r) => r.key === "VIA_LINK") ?? { exists: false }).exists === true,
+  "判定对 realpath 结果做——经检出内符号链接进来的路径不再被当成检出内部",
+);
+isTrue(
+  "v05r/外部根 不存在的路径也算外部根",
+  (roots13.find((r) => r.key === "ABSENT") ?? { exists: true, authorized: true }).exists === false &&
+    (roots13.find((r) => r.key === "ABSENT") ?? { authorized: true }).authorized === false,
+  "不管当前是否存在——服务可能在既有目录之外新建并写入",
+);
+isTrue(
+  "v05r/外部根 相对路径指外入列、指内不算",
+  roots13.some((r) => r.key === "REL_OUT") && !roots13.some((r) => r.key === "REL_IN"),
+  "../out 解析后落在检出外要设防；./data 落在检出内不算",
+);
+// 缺口 3：不存在的外部根也要求落点表行（对它的 find 失败按既有「未能核查」口径写）
+const rootsAbsent13: DataRoot[] = [{ key: "ABSENT", path: "/datas/absent", raw: "/datas/absent", exists: false, authorized: false }];
+isTrue(
+  "v05r/不存在的外部根也要求落点表行",
+  landingTableProblems("", rootsAbsent13, "", false).problems.some((p) => p.includes("ABSENT")),
+  "落点表仍按 env 键名对账，缺行点名",
+);
+// 缺口 3：读取 .env 的三种走向（不存在 / 读错 / 正常）——missing 不设防，error 拒绝起服复现
+eq("v05r/env读取 正常", parseEnvReadResult('{"ok":true,"text":"A=1\\n"}').status, "ok");
+eq("v05r/env读取 正常带出全文", parseEnvReadResult('{"ok":true,"text":"A=1"}').text, "A=1");
+eq("v05r/env读取 ENOENT按不存在", parseEnvReadResult('{"ok":false,"code":"ENOENT"}').status, "missing");
+eq("v05r/env读取 ENOTDIR按不存在", parseEnvReadResult('{"ok":false,"code":"ENOTDIR"}').status, "missing");
+eq("v05r/env读取 EACCES按读错", parseEnvReadResult('{"ok":false,"code":"EACCES"}').status, "error");
+eq("v05r/env读取 非JSON输出按读错", parseEnvReadResult("spawn 崩了").status, "error");
+// 缺口 1：沙箱路径的安全删除判定（只删系统临时目录下带前缀的一级路径；argv 不带尾斜杠）
+eq("v05r/沙箱删除 合法路径返回argv", safeSandboxRmArg("/tmp/i2r-sandbox-AbCdEf", "/tmp"), ["-rf", "/tmp/i2r-sandbox-AbCdEf"]);
+eq("v05r/沙箱删除 路径尾斜杠被剥", safeSandboxRmArg("/tmp/i2r-sandbox-AbCdEf/", "/tmp"), ["-rf", "/tmp/i2r-sandbox-AbCdEf"]);
+eq("v05r/沙箱删除 tmpRoot尾斜杠归一", safeSandboxRmArg("/tmp/i2r-sandbox-AbCdEf", "/tmp/"), ["-rf", "/tmp/i2r-sandbox-AbCdEf"]);
+eq("v05r/沙箱删除 非临时目录拒绝", safeSandboxRmArg("/home/me/i2r-sandbox-AbCdEf", "/tmp"), null);
+eq("v05r/沙箱删除 无前缀拒绝", safeSandboxRmArg("/tmp/other-dir", "/tmp"), null);
+eq("v05r/沙箱删除 嵌套路径拒绝", safeSandboxRmArg("/tmp/sub/i2r-sandbox-AbCdEf", "/tmp"), null);
+eq("v05r/沙箱删除 等于临时目录本身拒绝", safeSandboxRmArg("/tmp", "/tmp"), null);
+eq("v05r/沙箱删除 前缀后缀为空拒绝", safeSandboxRmArg("/tmp/i2r-sandbox-", "/tmp"), null);
+// 缺口 2：沙箱契约——只能放拷贝、禁链接充当可写库、总体积上限（数值写进 ask 文本与红线）
+eq("v05r/沙箱上限常量 1GiB", SANDBOX_MAX_BYTES, 1073741824);
+const blockSandbox13 = dataRootsAskBlock("解析到 2 个键", roots12b, "/tmp/i2r-sandbox-X");
+isTrue(
+  "v05r/ask块写明拷贝契约与体积上限",
+  blockSandbox13.includes("拷贝") && blockSandbox13.includes("硬链接") && blockSandbox13.includes("符号链接") && blockSandbox13.includes("1 GB"),
+  "沙箱里只能放拷贝——ask 文本里的数值与 SANDBOX_MAX_BYTES 一致",
+);
+isTrue(
+  "v05r/REPRO_SYSTEM 红线补沙箱契约",
+  REPRO_SYSTEM.includes("拷贝") && REPRO_SYSTEM.includes("硬链接") && REPRO_SYSTEM.includes("1 GB") && REPRO_SYSTEM.includes("reproduced=false"),
+  "数据安全红线要求沙箱只能放拷贝、数据搬不进沙箱就如实报 false",
+);
 
 // ────────────────────────── 汇总 ──────────────────────────
 log(`selftest：${passed + failed} 个断言，${passed} 过，${failed} 败`);

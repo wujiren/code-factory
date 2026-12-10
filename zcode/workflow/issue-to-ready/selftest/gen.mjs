@@ -103,6 +103,17 @@ const NAMES = [
   "maxPatternNumber",
   "latestPlanComment",
   "planPendingDecisionFromComment",
+  // v0.5 复核补丁（PR #8 评论 7591042015 的 4 处缺口）：.env 解析与 realpath / 沙箱契约
+  "EnvReadResult",
+  "SANDBOX_MAX_BYTES",
+  "REPRO_SYSTEM",
+  "stripInlineComment",
+  "looksLikePathValue",
+  "normalizePosixPath",
+  "envPathCandidate",
+  "envPathCandidates",
+  "parseEnvReadResult",
+  "safeSandboxRmArg",
 ];
 
 // snippet 禁用的 facade 成员（EvalWorkflowSnippet 里它们不存在，见 SKILL.md §16.6）。
