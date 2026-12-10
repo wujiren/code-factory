@@ -17,7 +17,7 @@ args:
   allowDataRoots:
     type: json
     required: false
-    description: 字符串数组（绝对路径）。S2 复现默认拒绝连用检出之外已存在的数据目录（.env 数据键指向它们时一律覆盖到程序创建的临时沙箱才能起服）；把某个数据根列入本参数，即视为本次运行显式授权复现服务连用它（如实落点，程序做有界改动核查并在报告里公布改动清单）。默认 []。
+    description: 字符串数组（绝对路径）。S2 复现默认拒绝连用检出之外的数据根（.env 数据键经解析与 realpath 落在检出之外的都算——含相对路径、经符号链接指到检出外的与当前不存在的路径；未授权时一律覆盖到程序创建的临时沙箱才能起服：沙箱里只能放拷贝，禁硬链接/符号链接充当可写库，总体积上限 1 GiB，数据搬不进沙箱就如实报 reproduced=false）；把某个数据根列入本参数，即视为本次运行显式授权复现服务连用它（如实落点）；.env 读不了（权限等）时拒绝起服复现。程序在复现返回后与运行终态各做一次有界改动核查并在报告/结论里公布改动清单。默认 []。
 */
 
 // ============================================================================
@@ -35,6 +35,27 @@ args:
 //   或连到未授权数据根的结论不被接受（定向重问一次，仍不过停止并指明原因——不能只靠提示
 //   词）。程序在 S2 前后对全部外部数据根做有界改动核查（时间戳文件 + find -newer，带超时），
 //   改动清单写进复现评论；未授权数据根出现改动按数据安全事件停止并发醒目情况说明。
+//
+// v0.5 复核补丁（调度方复核 PR #8 发现 4 处缺口，评论 7591042015）：
+// - 缺口 1 沙箱从不清理：S2 主体包进 try/finally 单点收尾——每条退出路径（正常结束、
+//   stopWithNotice、securityStop、复现后继续往下走）都先经 finally 清理复现沙箱与一次性
+//   克隆再返回。删除经 safeSandboxRmArg 校验：只删系统临时目录之下、带 i2r-sandbox- 前缀
+//   的一级路径；rm -rf 不带尾斜杠——路径本身是符号链接时只删链接不进目标，沙箱内指向
+//   别处的链接也不跟随；删除失败只记日志，不影响主流程。
+// - 缺口 2 沙箱无体积上限、不禁链接充当可写库：ask 与 REPRO_SYSTEM 数据安全红线写明
+//   沙箱里只能放拷贝（禁 cp -al/ln 硬链接、禁指向真实数据根的符号链接充当库或数据目录
+//   ——写会穿透到真实文件）、总体积上限 SANDBOX_MAX_BYTES（1 GiB）；复现所需数据超过
+//   上限或搬不进沙箱就如实报 reproduced=false 并写明缺什么数据，不得用链接绕过。
+// - 缺口 3 .env 解析漏判不出声、不看符号链接：parseEnvEntries 支持 export 前缀与行内
+//   注释；值含路径分隔符即按「绝对或相对检出目录」解析并求 realpath——落在检出 realpath
+//   之外的一律算外部数据根（不管当前是否存在；经检出内符号链接指到检出外的也算），
+//   不存在的根也进落点表与改动核查（find 失败按「未能核查」写）；落点表仍按 env 键名
+//   对账、「原值」写 .env 原值；runNodeReadTextFile 用 JSON 区分文件不存在（浅克隆正常，
+//   照旧不设防）与其他读错（读不了就拒绝起服复现，发情况说明停止并写明原因）。
+// - 缺口 4 改动核查只做一次：运行的终态补一次核查（stopWithNotice / enterBlocked /
+//   到达 ready 的返回点）——复现员忘停服务时的后续写入也查得到；发现未授权根有改动在
+//   最终情况说明/结论里醒目列出文件清单（程序不回滚），授权根的改动如实附上；核查超时/
+//   失败沿用「未能核查」口径，不算致命。
 // - P1-1 gate ✅ 引用校验与 gateAsk 口径不一致（复合引用必然校验失败，#120 两败停机 6→16）：
 //   ask 收紧为「括号里放且只放一个引用——正文章节名原文或一条评论完整链接」；checkGateRefs
 //   放宽为拆段匹配（按「；」拆段，段内「……」章节名或评论数字 id 都可命中）；重问写明匹配
@@ -300,16 +321,28 @@ interface GateUnvalidated {
   json: string | null;
   reasons: string[];
 }
-// v0.5（P0-1）：.env 数据键与外部数据根——值为「检出之外已存在目录」的数据键是复现写库的
-// 风险面：未授权（不在 allowDataRoots）必须沙箱化，授权才可如实连用并接受改动核查。
+// v0.5（P0-1）：.env 数据键与外部数据根——解析后落在检出之外的数据键是复现写库的风险面：
+// 未授权（不在 allowDataRoots）必须沙箱化，授权才可如实连用并接受改动核查。
 interface EnvEntry {
   key: string;
   value: string;
 }
+// 复核补丁（缺口 3）：外部数据根的判定对 realpath 结果做——path 是解析后的绝对路径
+//（realpath 优先，求不了用解析出的字面值），raw 是 .env 原值（落点表「原值」按它写）；
+// exists=false 的根也入列设防（服务可能在该处新建并写入）。
 interface DataRoot {
   key: string;
-  path: string; // 原值（去尾斜杠归一化）
+  path: string; // 解析后的绝对路径（realpath 优先，求不了用字面值；去尾斜杠归一）
+  raw: string; // .env 里的原值（去首尾空白）
+  exists: boolean; // 解析路径当前是否存在
   authorized: boolean;
+}
+// 复核补丁（缺口 3）：读取 .env 的三种走向——ok（正常）/ missing（文件不存在，一次性浅
+// 克隆的正常情况，不设防）/ error（权限等其他读错——无法判定数据根，拒绝起服复现）。
+interface EnvReadResult {
+  status: "ok" | "missing" | "error";
+  text: string;
+  code: string;
 }
 // v0.5（P0-1）：复现报告「数据根落点表」的一行：- 键名｜原值：<原值>｜实际：<实际生效值>
 interface LandingRow {
@@ -357,6 +390,10 @@ let lastReviewBody = "";
 let s1Fails = 0;
 let s2Fails = 0;
 let s2DirtyRetries = 0;
+// 复核补丁（缺口 4）：本次运行 S2 涉及的外部数据根——非空时，运行的终态（stopWithNotice /
+// enterBlocked / 到达 ready 的返回点）补一次改动核查。S2 每次进入先清空、按解析结果回填，
+// 同一运行经 gate backTo 重入 S2 不会带着上一轮的旧根。
+let s2DataRoots: DataRoot[] = [];
 let s1GapsText = "";
 let lastCmdFailure = "";
 let intentSeq = 0;
@@ -944,10 +981,13 @@ async function runNodeWriteFile(step: string, filePath: string, content: string)
   }
 }
 
-// v0.5（P0-1）：S2 数据根守卫的三个只读/建目录原语与一个有界 find。文件缺失读出空串、
-// 退出码 0（调用方按「没有 .env」如实处理，不报错）；stat 判定一次批量返回 JSON。
+// v0.5（P0-1）：S2 数据根守卫的三个只读/建目录原语与一个有界 find。
+// 复核补丁（缺口 3）：读取结果用 JSON 输出 {ok:true,text}|{ok:false,code}——纯解析在
+// parseEnvReadResult 里区分「文件不存在」（ENOENT/ENOTDIR，一次性浅克隆的正常情况）与
+// 「其他读错」（权限等——读不了就无法判定数据根，调用方拒绝起服复现），不再把读错读成空串。
 async function runNodeReadTextFile(step: string, filePath: string): Promise<CmdOutcome> {
-  const code = "const fs=require('fs');try{process.stdout.write(fs.readFileSync(process.argv[1],'utf8'))}catch(e){}";
+  const code =
+    "const fs=require('fs');let r;try{r={ok:true,text:fs.readFileSync(process.argv[1],'utf8')}}catch(e){r={ok:false,code:e.code||'ERR'}}process.stdout.write(JSON.stringify(r))";
   try {
     const r = await world.run("node", ["-e", code, filePath]);
     return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr, rejected: false, cmd: "node" };
@@ -955,9 +995,12 @@ async function runNodeReadTextFile(step: string, filePath: string): Promise<CmdO
     return cmdRejected(step, "node", e);
   }
 }
-async function runNodeStatDirs(step: string, paths: string[]): Promise<CmdOutcome> {
+// 复核补丁（缺口 3）：批量 stat/realpath——每个候选路径返回 realpath（不存在为空串）与
+// 是否目录（在 realpath 上 stat，符号链接在 realpath 这一步就被解开）。检出目录本身也
+// 作为候选传入，取它的 realpath 供「检出内/外」判定对账。
+async function runNodePathStats(step: string, paths: string[]): Promise<CmdOutcome> {
   const code =
-    "const fs=require('fs');const out={};for(const p of process.argv.slice(1)){try{out[p]=fs.statSync(p).isDirectory()}catch(e){out[p]=false}}process.stdout.write(JSON.stringify(out))";
+    "const fs=require('fs');const out={};for(const p of process.argv.slice(1)){let real='',isDir=false;try{real=fs.realpathSync(p);isDir=fs.statSync(real).isDirectory()}catch(e){}out[p]={real:real,isDir:isDir}}process.stdout.write(JSON.stringify(out))";
   try {
     const r = await world.run("node", ["-e", code, ...paths]);
     return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr, rejected: false, cmd: "node" };
@@ -974,6 +1017,35 @@ async function runNodeMkdirTemp(step: string): Promise<CmdOutcome> {
   } catch (e) {
     return cmdRejected(step, "node", e);
   }
+}
+// 复核补丁（缺口 1）：沙箱统一收尾——拿系统临时目录（判定用的根）与安全删除。
+async function runNodeTmpDir(step: string): Promise<CmdOutcome> {
+  const code = "const os=require('os');process.stdout.write(os.tmpdir())";
+  try {
+    const r = await world.run("node", ["-e", code]);
+    return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr, rejected: false, cmd: "node" };
+  } catch (e) {
+    return cmdRejected(step, "node", e);
+  }
+}
+// 复核补丁（缺口 1）：沙箱删除的统一入口——先经 safeSandboxRmArg 校验路径（只删系统临时
+// 目录之下、带 i2r-sandbox- 前缀的一级路径），rm -rf 不带尾斜杠（路径本身是符号链接时
+// 只删链接不进目标，沙箱内指向别处的链接 rm -rf 也不跟随）。删除失败只记日志，不影响
+// 主流程（宁可留着不删，也不误删）。
+async function removeSandboxDir(step: string, sandboxPath: string): Promise<void> {
+  const t = await runNodeTmpDir(step);
+  if (t.exitCode !== 0 || t.stdout.trim() === "") {
+    log(`${step}：拿不到系统临时目录（node 退出码 ${t.exitCode}${t.rejected ? "，world.run 被拒" : ""}），沙箱留待人工清理：${sandboxPath}`);
+    return;
+  }
+  const argv = safeSandboxRmArg(sandboxPath, t.stdout.trim());
+  if (argv === null) {
+    log(`${step}：路径不满足安全删除条件（须为系统临时目录下一级的 i2r-sandbox- 前缀目录），跳过删除：${sandboxPath}`);
+    return;
+  }
+  const r = await runRm(step, argv);
+  if (r.exitCode !== 0) log(`${step}：沙箱删除失败（rm 退出码 ${r.exitCode}${r.rejected ? "，world.run 被拒" : ""}），留待人工清理：${sandboxPath}`);
+  else log(`${step}：复现沙箱已清理：${sandboxPath}`);
 }
 // 有界改动核查（授权与未授权的外部数据根都查）：find -newer 时间戳文件，2 分钟超时，
 // 输出只留尾部（数据根可能很大）。核查失败/超时不致命——写「未能核查」，不虚判。
@@ -992,7 +1064,9 @@ async function auditDataRootChanges(roots: DataRoot[], stampPath: string): Promi
   const lines: string[] = [];
   const unauthorizedChanged: string[] = [];
   for (const r of roots) {
-    const tag = `${r.key}（${r.path}${r.authorized ? "，已授权" : "，未授权"}）`;
+    // 复核补丁（缺口 3）：标签带 .env 原值与解析结果（不一致时都列出）；不存在的根 find
+    // 必失败，沿用「未能核查」口径（服务可能新建并写入，落点表照样要求有行）。
+    const tag = `${r.key}（原值 ${r.raw}${r.path !== r.raw ? `，解析为 ${r.path}` : ""}${r.exists ? "" : "，当前不存在"}，${r.authorized ? "已授权" : "未授权"}）`;
     const f = await runFind("S2 数据根改动核查", r.path, stampPath);
     if (f.exitCode !== 0) {
       lines.push(`- ${tag}：未能核查（find 失败或超时，不致命但未核实）`);
@@ -1009,6 +1083,16 @@ async function auditDataRootChanges(roots: DataRoot[], stampPath: string): Promi
     }
   }
   return { lines, unauthorizedChanged };
+}
+// 复核补丁（缺口 4）：运行的终态补一次数据根改动核查——复现 ask 返回后立刻做的那次核查
+// 查不到「复现员忘停服务」的后续写入（#114 本身就是忘停 pnpm dev）。stopWithNotice /
+// enterBlocked 与到达 ready 的返回点经这里兜住；本次运行 S2 未涉及外部数据根时是空操作。
+// 超时/失败沿用「未能核查」口径，不算致命；发现未授权根有改动只在情况说明/结论里醒目
+// 列出文件清单——程序不回滚（回滚同样是对该数据根的写操作）。
+async function finalDataRootAudit(): Promise<{ lines: string[]; unauthorizedChanged: string[] }> {
+  if (s2DataRoots.length === 0) return { lines: [], unauthorizedChanged: [] };
+  const stampPath = `.scratch/issue-${issueRef}-repro-stamp.md`;
+  return await auditDataRootChanges(s2DataRoots, stampPath);
 }
 
 // v0.2（P1-1）：两次重试尝试之间的短暂退避。命令名是字面量 "sleep"；sleep 失败或被拒
@@ -1135,20 +1219,40 @@ function diffLinesOf(statusOut: string): string {
 // ────────────────── S2 数据根落点守卫（v0.5 P0-1：默认拒绝、显式授权） ──────────────────
 // 事故（第 4 次尝试）：REPRO_SYSTEM 红线只禁 agent 自己执行写操作，复现员起的 dev 服务经
 // 检出 .env 的数据键写动了部署库（412 行）——「提示词写了红线、agent 自认为没写、服务写了」。
-// 程序守卫三层：① 只读解析检出 .env，把值为「检出之外已存在目录」的键列为外部数据根；
-// ② 未授权 → 强制沙箱 + 阳性对照，授权 → 如实落点；③ 报告落点表程序解析校验 + S2 前后
-// 有界改动核查（时间戳文件 + find -newer）。
-// 只解析 KEY=VALUE 行（跳过注释与空行，去引号）；解析不了的输入返回空数组——调用方把
-// 「未解析」如实写进 ask 与日志，不虚构解析结果。
+// 程序守卫三层：① 只读解析检出 .env，把解析后落在检出 realpath 之外的键列为外部数据根
+//（含经检出内符号链接指到检出外的、与当前不存在的——服务可能新建后写入）；② 未授权 →
+// 强制沙箱 + 阳性对照，授权 → 如实落点；③ 报告落点表程序解析校验 + 复现后与运行终态
+// 两轮有界改动核查（时间戳文件 + find -newer）。
+// 只解析 KEY=VALUE 行（跳过注释与空行；支持 `export ` 前缀与行内注释；去引号）；解析不了
+// 的输入返回空数组——调用方把「未解析」如实写进 ask 与日志，不虚构解析结果。
+// 复核补丁（缺口 3）：export 前缀与行内注释都会让键漏判，漏判时守卫整体无声——全部纳入解析。
+function stripInlineComment(value: string): string {
+  // 行内注释：引号外、空白之后的 # 起到行尾（引号内的 # 与紧贴值的 # 属于值本身）
+  let quote: string | null = null;
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i] ?? "";
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#" && i > 0 && /\s/.test(value[i - 1] ?? "")) return value.slice(0, i).trim();
+  }
+  return value.trim();
+}
 function parseEnvEntries(envText: string): EnvEntry[] {
   const out: EnvEntry[] = [];
   for (const lineRaw of envText.split("\n")) {
-    const line = lineRaw.trim();
+    let line = lineRaw.trim();
     if (line === "" || line.startsWith("#")) continue;
+    if (/^export\s+/.test(line)) line = line.replace(/^export\s+/, "").trim();
     const eq = line.indexOf("=");
     if (eq <= 0) continue;
     const key = line.slice(0, eq).trim();
-    let value = line.slice(eq + 1).trim();
+    let value = stripInlineComment(line.slice(eq + 1));
     if ((value.startsWith('"') && value.endsWith('"') && value.length >= 2) || (value.startsWith("'") && value.endsWith("'") && value.length >= 2)) {
       value = value.slice(1, -1);
     }
@@ -1157,22 +1261,110 @@ function parseEnvEntries(envText: string): EnvEntry[] {
   }
   return out;
 }
-// 外部数据根 = 值为绝对路径、不在检出目录之内、且真实存在的目录（existsDir 由程序 statSync
-// 批量判定，纯函数不做 IO）。authorized = 命中 allowDataRoots（前缀匹配，路径去尾斜杠归一）。
-function externalDataRoots(entries: EnvEntry[], workDir: string, existsDir: Record<string, boolean>, allowRoots: string[]): DataRoot[] {
-  const out: DataRoot[] = [];
+// 复核补丁（缺口 2）：沙箱总体积上限（1 GiB）——复现所需数据超过上限或搬不进沙箱时如实报
+// reproduced=false 并写明缺什么数据，不得用硬链接/符号链接凑体积绕过（契约写进 ask 文本与
+// REPRO_SYSTEM；REPRO_SYSTEM 里的「1 GB」措辞与本常量保持一致）。
+const SANDBOX_MAX_BYTES = 1_073_741_824;
+// 复核补丁（缺口 3）：值「像路径」——以 /、./、../ 开头或含路径分隔符。相对检出目录的
+// 数据键（如 ./corpus、../out）同样按数据根候选解析，不再只认绝对路径。
+function looksLikePathValue(v: string): boolean {
+  return v.startsWith("/") || v.startsWith("./") || v.startsWith("../") || v.includes("/");
+}
+// POSIX 路径的字面归一（纯函数，不碰文件系统）：叠斜杠折叠、解析 . 与 ..。供「不存在的
+// 路径求不了 realpath」时按解析出的绝对路径参与判定——../ 穿越检出目录不会误判成检出内。
+function normalizePosixPath(p: string): string {
+  const abs = p.startsWith("/");
+  const out: string[] = [];
+  for (const seg of p.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      if (out.length > 0 && out[out.length - 1] !== "..") out.pop();
+      else if (!abs) out.push("..");
+      continue;
+    }
+    out.push(seg);
+  }
+  const joined = out.join("/");
+  return abs ? `/${joined}` : joined === "" ? "." : joined;
+}
+// .env 值 → 候选绝对路径：绝对路径原样归一；相对值相对检出目录解析。
+function envPathCandidate(value: string, workDir: string): string {
+  const v = value.trim().replace(/\/+$/, "");
+  if (v === "") return "";
+  if (v.startsWith("/")) return normalizePosixPath(v);
+  if (workDir === "") return "";
+  return normalizePosixPath(`${workDir.replace(/\/+$/, "")}/${v}`);
+}
+// 全部候选（去重、只留绝对路径）——作为传给 runNodePathStats 批量 stat/realpath 的键序；
+// externalDataRoots 用同一套函数取候选，保证 stats 的键与查找键一一对应。
+function envPathCandidates(entries: EnvEntry[], workDir: string): string[] {
+  const out: string[] = [];
   const seen = new Set<string>();
   for (const e of entries) {
-    const v = e.value.trim().replace(/\/+$/, "");
-    if (!v.startsWith("/")) continue;
-    if (workDir !== "" && (v === workDir || v.startsWith(`${workDir}/`))) continue;
-    if (existsDir[v] !== true) continue;
-    if (seen.has(v)) continue;
-    seen.add(v);
-    const authorized = allowRoots.some((a) => a !== "" && (v === a || v.startsWith(`${a}/`)));
-    out.push({ key: e.key, path: v, authorized });
+    if (!looksLikePathValue(e.value)) continue;
+    const cand = envPathCandidate(e.value, workDir);
+    if (cand === "" || !cand.startsWith("/") || seen.has(cand)) continue;
+    seen.add(cand);
+    out.push(cand);
   }
   return out;
+}
+// 外部数据根 = 解析（含 realpath）后落在检出 realpath 之外的键——不管它当前是否存在。
+// 复核补丁（缺口 3）：检出里确有符号链接指到检出外的数据目录，按字符串比较会被当成检出
+// 内部而不设防——判定一律对 realpath 结果做（realpath 由程序经 runNodePathStats 批量求出，
+// 纯函数不做 IO；求不了 realpath 的用解析出的绝对路径）；不存在的根也入列（服务可能新建）。
+// authorized = 命中 allowDataRoots（前缀匹配，路径去尾斜杠归一；解析后路径与 .env 原值任一
+// 命中即可——原值是用户在参数里亲手写的路径）。
+function externalDataRoots(entries: EnvEntry[], workDir: string, workDirReal: string, stats: Record<string, { real: string; isDir: boolean }>, allowRoots: string[]): DataRoot[] {
+  const out: DataRoot[] = [];
+  const seenKeys = new Set<string>();
+  const insideBase = (workDirReal !== "" ? workDirReal : workDir).replace(/\/+$/, "");
+  for (const e of entries) {
+    if (seenKeys.has(e.key)) continue;
+    if (!looksLikePathValue(e.value)) continue;
+    const cand = envPathCandidate(e.value, workDir);
+    if (cand === "" || !cand.startsWith("/")) continue;
+    const st = stats[cand];
+    const real = st !== undefined && st.real !== "" ? normalizePosixPath(st.real) : "";
+    const resolved = real !== "" ? real : cand;
+    if (insideBase !== "" && (resolved === insideBase || resolved.startsWith(`${insideBase}/`))) continue;
+    seenKeys.add(e.key);
+    const hit = (p: string): boolean => allowRoots.some((a) => a !== "" && (p === a || p.startsWith(`${a}/`)));
+    const authorized = hit(resolved) || hit(e.value.trim().replace(/\/+$/, ""));
+    out.push({ key: e.key, path: resolved, raw: e.value.trim(), exists: real !== "", authorized });
+  }
+  return out;
+}
+// 复核补丁（缺口 1）：沙箱删除的纯判定——只允许「系统临时目录之下、单层、i2r-sandbox-
+// 前缀、前缀后缀非空」的路径，返回 rm 的 argv。rm -rf 不带尾斜杠：路径本身是符号链接时
+// 只删链接不进目标，沙箱内指向别处的链接 rm -rf 同样不跟随；尾斜杠在判定前剥掉，保证进
+// argv 的路径不带尾斜杠。不满足条件返回 null——宁可留着不删，也不误删。
+function safeSandboxRmArg(sandboxPath: string, tmpRoot: string): string[] | null {
+  const p = sandboxPath.trim().replace(/\/+$/, "");
+  const root = tmpRoot.trim().replace(/\/+$/, "");
+  if (p === "" || root === "" || p === root) return null;
+  if (!p.startsWith(`${root}/`)) return null;
+  const base = p.slice(root.length + 1);
+  const prefix = "i2r-sandbox-";
+  if (base.includes("/") || !base.startsWith(prefix) || base.length <= prefix.length) return null;
+  return ["-rf", p];
+}
+// 复核补丁（缺口 3）：runNodeReadTextFile 的 JSON 结果解析——三种走向由纯函数判定：
+// ok（正常解析）/ missing（ENOENT/ENOTDIR＝文件不存在，一次性浅克隆的正常情况，不设防）/
+// error（权限等其他读错——读不了就无法判定数据根，调用方拒绝起服复现）。stdout 不是合法
+// JSON（node 本身失败）也按 error 处理。
+function parseEnvReadResult(stdout: string): EnvReadResult {
+  try {
+    const j = JSON.parse(stdout) as { ok?: unknown; text?: unknown; code?: unknown };
+    if (j.ok === true && typeof j.text === "string") return { status: "ok", text: j.text, code: "" };
+    if (j.ok === false && typeof j.code === "string") {
+      if (j.code === "ENOENT" || j.code === "ENOTDIR") return { status: "missing", text: "", code: j.code };
+      return { status: "error", text: "", code: j.code };
+    }
+    return { status: "error", text: "", code: "ERR" };
+  } catch {
+    return { status: "error", text: "", code: "ERR" };
+  }
 }
 // 解析复现报告里的落点表行（格式在 reproAsk 固定声明）：- 键名｜原值：<from>｜实际：<to>
 function parseLandingTable(body: string): LandingRow[] {
@@ -1195,7 +1387,8 @@ function landingTableProblems(body: string, roots: DataRoot[], sandboxDir: strin
   for (const root of roots) {
     const row = byKey.get(root.key);
     if (row === undefined) {
-      problems.push(`落点表缺少数据键 ${root.key}（原值 ${root.path}）`);
+      // 复核补丁（缺口 3）：「原值」按 .env 里的原值写（root.raw），不再是解析后的路径
+      problems.push(`落点表缺少数据键 ${root.key}（原值 ${root.raw}）`);
       continue;
     }
     const to = row.to.trim().replace(/\/+$/, "");
@@ -1223,14 +1416,20 @@ function landingTableProblems(body: string, roots: DataRoot[], sandboxDir: strin
 function dataRootsAskBlock(parseNote: string, external: DataRoot[], sandboxDir: string): string {
   const lines: string[] = [`步骤 0（数据根落点——程序已只读解析工作目录的 .env；${parseNote}）：`];
   if (external.length === 0) {
-    lines.push("   - 未检出指向检出之外已存在目录的数据键。");
+    lines.push("   - 未检出指向检出之外的数据键（含经符号链接指向检出外的与当前不存在的路径）。");
   } else {
     for (const r of external) {
-      lines.push(`   - ${r.key} → ${r.path}（检出之外已存在的目录；${r.authorized ? "本次已列入授权白名单，可按原值连用" : "未授权——禁止让服务连接或写入，必须覆盖为下方沙箱内路径"}）`);
+      lines.push(
+        `   - ${r.key} → 原值 ${r.raw}${r.path !== r.raw ? `（解析为 ${r.path}）` : ""}（检出之外的${r.exists ? "已存在目录" : "路径，当前不存在——服务可能在该处新建并写入，同样设防"}；${r.authorized ? "本次已列入授权白名单，可按原值连用" : "未授权——禁止让服务连接或写入，必须覆盖为下方沙箱内路径"}）`,
+      );
     }
   }
   if (sandboxDir !== "") {
+    const gb = Math.round(SANDBOX_MAX_BYTES / (1024 * 1024 * 1024));
     lines.push(`   - 沙箱目录（程序已创建）：${sandboxDir}。起服前必须把上列每个数据键（以及配置链里其他会写数据根的键）导出覆盖到该沙箱下的子目录，再启动服务。`);
+    // 复核补丁（缺口 2）：沙箱契约——只能放拷贝、禁链接充当可写库、总体积上限。
+    lines.push("   - 沙箱里的数据只能是拷贝：禁止用硬链接（如 cp -al、不带 -s 的 ln）或指向真实数据根/检出外路径的符号链接充当沙箱里的库或数据目录——链接上的写会穿透到真实文件；用链接冒充拷贝按连用未授权数据根处理。");
+    lines.push(`   - 沙箱总体积上限 ${gb} GB：复现所需数据超过上限或搬不进沙箱时，不要拷贝、不要用链接绕过，reproduced 如实报 false 并写明缺什么数据。`);
     lines.push("   - 阳性对照（沙箱模式必做）：给出一个「沙箱里已有数据、已知能返回非空结果」的对照查询及其结果（写成「阳性对照：<查询> → <结果>」）；给不出对照、或复现所需数据无法在沙箱内具备，就如实报 reproduced=false 并写明差异——沙箱空数据下的「返回空」与被复现 bug 的现象相同，不得当作复现成功。");
   }
   return lines.join("\n");
@@ -1372,6 +1571,10 @@ const REPRO_SYSTEM = [
   // v0.5（P0-1）：服务进程写库等同于你写库——第 4 次尝试里复现员起的 dev 服务经检出 .env
   // 的数据键写动了部署库，红线只禁 agent 自己动手拦不住它起的服务。
   "数据安全红线：服务进程写库等同于你写库。起服前必须确认服务会写哪个数据根：凡会让服务写数据库/备份/语料/模型目录的 env 键，一律先按任务指令里的「数据根落点」覆盖为程序指定的沙箱路径再起服；未获本次授权的既有数据根，禁止让服务连接或写入；无法沙箱化就如实报 reproduced=false 并停，不得对着既有数据根起服。",
+  // 复核补丁（缺口 2）：沙箱里只能放拷贝，禁用链接充当可写库（写会穿透到真实文件）；
+  // 体积上限 1 GB（与 SANDBOX_MAX_BYTES 常量保持一致）——数据搬不进沙箱就如实报 false，
+  // 不得用链接绕过。
+  "沙箱契约：沙箱里的数据只能是拷贝——禁止用硬链接（如 cp -al、不带 -s 的 ln）或指向真实数据根/检出外路径的符号链接充当沙箱里的库或数据目录，链接上的写会穿透到真实文件，用链接冒充拷贝按连用未授权数据根处理；沙箱总体积上限 1 GB，复现所需数据超过上限或搬不进沙箱时，不要拷贝、不要用链接绕过，如实报 reproduced=false 并写明缺什么数据。",
   "可以按复现步骤启动本地 dev 服务，但只许监听回环地址（127.0.0.1/localhost）。",
   "步骤跑不通就如实报 reproduced=false 并写清差异（版本/环境/数据），不得即兴换路。返回前必须终止你启动的所有进程，并在报告里列出（PID、端口）与清理结果。",
   "回答末尾必须有 <!--verdict ...--> 尾块，没有视为未完成。如果指令互相矛盾或环境无法满足红线，如实说明并停下。",
@@ -2005,10 +2208,28 @@ function notCoveredLines(): string[] {
 async function stopWithNotice(title: string, lines: string[], activeModel: string): Promise<Record<string, unknown>> {
   // v0.2（P2-1）：每条停止说明统一写明「当前停在哪个状态、修好后怎么续跑」——
   // 与 capStop / enterBlocked 口径一致，不再只有命令与 stderr。
+  // 复核补丁（缺口 4）：停点是运行的终态——对本次运行 S2 涉及过的外部数据根补一次改动
+  // 核查（复现 ask 返回后立刻做的那次查不到「复现员忘停服务」的后续写入）。未授权根有
+  // 改动在停止说明里醒目列出文件清单（程序不回滚）；授权根的改动如实附上；核查超时/
+  // 失败沿用「未能核查」口径，不算致命。
+  const finAudit = await finalDataRootAudit();
+  const auditNoteLines =
+    finAudit.lines.length === 0
+      ? []
+      : ["程序备注（运行终态·数据根改动核查）：", ...finAudit.lines];
+  const unauthWarnLines =
+    finAudit.unauthorizedChanged.length === 0
+      ? []
+      : [
+          `数据安全警告：下列未授权数据根在复现窗口内出现改动（共 ${finAudit.unauthorizedChanged.length} 项）——程序不回滚，请人工核查文件清单（见上）并评估是否需要恢复：`,
+          ...finAudit.unauthorizedChanged.map((s) => `- ${s}`),
+        ];
   const body = [
     "issue-to-ready workflow 在此停止。原因与证据：",
     "",
     ...lines.map((l) => `- ${l}`),
+    ...(auditNoteLines.length > 0 ? ["", ...auditNoteLines] : []),
+    ...(unauthWarnLines.length > 0 ? ["", ...unauthWarnLines] : []),
     "",
     `当前停在：status:${currentLabel}（本次运行止于该状态，标签未再变动）。`,
     `续跑方式：修复后直接重跑本 workflow 即可——入口按 issue 真实标签（status:${currentLabel}）断点切入，已完成的环节不会重做；本次失败丢弃的中间产物（若有）会按该状态的处理流程重新生成。`,
@@ -2017,9 +2238,13 @@ async function stopWithNotice(title: string, lines: string[], activeModel: strin
   const posted = await postComment(title, body, activeModel, null);
   if (!posted) log("停止说明评论发布失败");
   const reason = lines.join("；");
+  const warnSuffix =
+    finAudit.unauthorizedChanged.length === 0
+      ? ""
+      : `；数据安全警告：未授权数据根在复现窗口内出现改动（${finAudit.unauthorizedChanged.length} 项，文件清单见情况说明评论，程序不回滚）`;
   report({ event: "stopped", issue: issueNum, repo, reason });
   return {
-    conclusion: `${repo}#${issueNum} 推进停止：${reason}`,
+    conclusion: `${repo}#${issueNum} 推进停止：${reason}${warnSuffix}`,
     issue: issueNum,
     repo,
     stopped: true,
@@ -2047,10 +2272,26 @@ async function enterBlocked(reason: string, lines: string[], activeModel: string
   // v0.3（P2-2）：与 stopWithNotice 统一口径——写明 issue 现停在 status:blocked、谁来
   // 解除、解除后从哪个状态续跑。列表标记（- 前缀）统一由本函数负责，调用方传裸文本行
   //（此前调用方自带缩进前缀、本函数再加一层，渲染成「-   - 」双重前缀）。
+  // 复核补丁（缺口 4）：blocked 同样是运行的终态——补一次数据根改动核查（口径同
+  // stopWithNotice；本次运行 S2 未涉及外部数据根时是空操作）。
+  const finAudit = await finalDataRootAudit();
+  const auditNoteLines =
+    finAudit.lines.length === 0
+      ? []
+      : ["程序备注（运行终态·数据根改动核查）：", ...finAudit.lines];
+  const unauthWarnLines =
+    finAudit.unauthorizedChanged.length === 0
+      ? []
+      : [
+          `数据安全警告：下列未授权数据根在复现窗口内出现改动（共 ${finAudit.unauthorizedChanged.length} 项）——程序不回滚，请人工核查文件清单（见上）并评估是否需要恢复：`,
+          ...finAudit.unauthorizedChanged.map((s) => `- ${s}`),
+        ];
   const body = [
     "issue-to-ready workflow 触发护栏，已把 issue 置为 status:blocked。原因与证据：",
     "",
     ...lines.map((l) => `- ${l}`),
+    ...(auditNoteLines.length > 0 ? ["", ...auditNoteLines] : []),
+    ...(unauthWarnLines.length > 0 ? ["", ...unauthWarnLines] : []),
     "",
     "当前停在：status:blocked（本次运行止于该状态）。",
     `解除方式：由维护者或提报人解除——按上述回退点处理完后，把标签改回 status:${currentLabel}。`,
@@ -2062,9 +2303,13 @@ async function enterBlocked(reason: string, lines: string[], activeModel: string
   const moved = await moveStatus(currentLabel, "blocked");
   if (!moved) log(`打 status:blocked 失败（当前 status:${currentLabel}），请人工处理`);
   else log(`${repo}#${issueRef}：status:${currentLabel} → status:blocked`);
+  const warnSuffix =
+    finAudit.unauthorizedChanged.length === 0
+      ? ""
+      : `；数据安全警告：未授权数据根在复现窗口内出现改动（${finAudit.unauthorizedChanged.length} 项，文件清单见 blocked 说明评论，程序不回滚）`;
   report({ event: "blocked", issue: issueNum, repo, reason });
   return {
-    conclusion: `${repo}#${issueNum} 已按护栏置为 status:blocked：${reason}`,
+    conclusion: `${repo}#${issueNum} 已按护栏置为 status:blocked：${reason}${warnSuffix}`,
     issue: issueNum,
     repo,
     finalStatus: "blocked",
@@ -2626,264 +2871,301 @@ while (queue.length > 0) {
     if (steps > STEP_CAP) return await capStop(MODELS.flash);
     const pc = await precheck(currentLabel);
     if (typeof pc === "string") return stopExternal(pc);
-    // 决定工作目录：干净检出优先；否则一次性浅克隆
+    // 复核补丁（缺口 1）：S2 主体包进 try/finally 单点收尾——每一条退出路径（正常结束、
+    // stopWithNotice、securityStop、复现后继续往下走）都先经 finally 清理复现沙箱与一次性
+    // 克隆再返回，不逐出口加清理调用；沙箱删除经 removeSandboxDir 安全校验（只删系统临时
+    // 目录下带 i2r-sandbox- 前缀的一级路径），删除失败只记日志，不影响主流程。
+    // 工作目录三态提到 try 外：finally 的统一清理要引用。
     let workDir = "";
     let usedCheckout = false;
     let madeClone = false;
-    if (checkout !== "") {
-      const cleanRun = await runGit("S2 检出清洁检查", ["-C", checkout, "status", "--porcelain"]);
-      if (cleanRun.exitCode === 0 && cleanRun.stdout.trim() === "") {
-        workDir = checkout;
-        usedCheckout = true;
-      } else {
-        log("提供的检出不干净或不可用，改用一次性浅克隆");
-      }
-    }
-    if (workDir === "") {
-      const clonePath = `.scratch/issue-${issueRef}`;
-      // P2-5：先清掉上次运行可能残留的脚本自有目录，避免 clone 反复失败（路径固定、归本脚本所有）
-      await runRm("清理临时克隆残留", ["-rf", clonePath]);
-      // v0.2（P1-1）：clone 走网络，瞬时错误按命令层重试（目录已先清理，重复 clone 幂等）
-      const cloneRun = await withRetry("S2 浅克隆", (label) => runGit(label, ["clone", "--depth", "1", `https://github.com/${repo}.git`, clonePath]));
-      if (cloneRun.exitCode !== 0) {
-        return await stopWithNotice(
-          "【情况说明】issue-to-ready 停止：无法获得代码做复现",
-          [`git clone --depth 1 失败（退出码 ${cloneRun.exitCode}${cloneRun.rejected ? "，world.run 被拒（超时/spawn 失败/输出超限）" : ""}）`, `stderr 尾部：${cloneRun.stderr.slice(-300)}`],
-          MODELS.flash,
-        );
-      }
-      workDir = clonePath;
-      madeClone = true;
-    }
-    const beforeK = await runGit("S2 前后守卫快照", ["-C", workDir, "status", "--porcelain"]);
-    const beforeH = await runGit("S2 前后守卫快照", ["-C", workDir, "status", "--porcelain", "--untracked-files=no"]);
-    // ── v0.5（P0-1）数据根落点守卫：默认拒绝、显式授权 ──
-    // 只读解析检出 .env（解析不了就如实写「未解析」），把值为「检出之外已存在目录」的键
-    // 列为外部数据根；未授权 → 程序创建临时沙箱、ask 要求全部数据键覆盖到沙箱再起服且必须
-    // 给阳性对照；授权 → 如实落点。两种模式的报告都必须带落点表，程序解析校验。
-    const envRead = await runNodeReadTextFile("S2 只读解析 .env", `${workDir}/.env`);
-    const envEntries = envRead.exitCode === 0 ? parseEnvEntries(envRead.stdout) : [];
-    const envParseNote =
-      envRead.exitCode !== 0
-        ? "读取 .env 失败，未解析数据键"
-        : envRead.stdout.trim() === ""
-          ? "工作目录没有可解析的 .env（一次性浅克隆通常没有）"
-          : `解析到 ${envEntries.length} 个键`;
-    const statRun = await runNodeStatDirs("S2 判定候选数据目录", envEntries.map((e) => e.value.trim()).filter((v) => v.startsWith("/")));
-    let existsDir: Record<string, boolean> = {};
-    if (statRun.exitCode === 0 && statRun.stdout.trim() !== "") {
-      try {
-        existsDir = JSON.parse(statRun.stdout) as Record<string, boolean>;
-      } catch {
-        existsDir = {};
-      }
-    }
-    const externalRoots = externalDataRoots(envEntries, workDir, existsDir, allowRoots);
-    const sandboxMode = externalRoots.some((r) => !r.authorized);
     let sandboxDir = "";
-    if (sandboxMode) {
-      const mk = await runNodeMkdirTemp("S2 创建复现数据沙箱");
-      if (mk.exitCode !== 0 || mk.stdout.trim() === "") {
+    try {
+      // 决定工作目录：干净检出优先；否则一次性浅克隆
+      if (checkout !== "") {
+        const cleanRun = await runGit("S2 检出清洁检查", ["-C", checkout, "status", "--porcelain"]);
+        if (cleanRun.exitCode === 0 && cleanRun.stdout.trim() === "") {
+          workDir = checkout;
+          usedCheckout = true;
+        } else {
+          log("提供的检出不干净或不可用，改用一次性浅克隆");
+        }
+      }
+      if (workDir === "") {
+        const clonePath = `.scratch/issue-${issueRef}`;
+        // P2-5：先清掉上次运行可能残留的脚本自有目录，避免 clone 反复失败（路径固定、归本脚本所有）
+        await runRm("清理临时克隆残留", ["-rf", clonePath]);
+        // v0.2（P1-1）：clone 走网络，瞬时错误按命令层重试（目录已先清理，重复 clone 幂等）
+        const cloneRun = await withRetry("S2 浅克隆", (label) => runGit(label, ["clone", "--depth", "1", `https://github.com/${repo}.git`, clonePath]));
+        if (cloneRun.exitCode !== 0) {
+          return await stopWithNotice(
+            "【情况说明】issue-to-ready 停止：无法获得代码做复现",
+            [`git clone --depth 1 失败（退出码 ${cloneRun.exitCode}${cloneRun.rejected ? "，world.run 被拒（超时/spawn 失败/输出超限）" : ""}）`, `stderr 尾部：${cloneRun.stderr.slice(-300)}`],
+            MODELS.flash,
+          );
+        }
+        workDir = clonePath;
+        madeClone = true;
+      }
+      const beforeK = await runGit("S2 前后守卫快照", ["-C", workDir, "status", "--porcelain"]);
+      const beforeH = await runGit("S2 前后守卫快照", ["-C", workDir, "status", "--porcelain", "--untracked-files=no"]);
+      // ── v0.5（P0-1）数据根落点守卫：默认拒绝、显式授权 ──
+      // 只读解析检出 .env（解析不了就如实写「未解析」），把解析后落在检出 realpath 之外的
+      // 键列为外部数据根（含经符号链接指到检出外的与当前不存在的）；未授权 → 程序创建临时
+      // 沙箱、ask 要求全部数据键覆盖到沙箱再起服且必须给阳性对照；授权 → 如实落点。两种
+      // 模式的报告都必须带落点表，程序解析校验。
+      s2DataRoots = [];
+      const envReadRaw = await runNodeReadTextFile("S2 只读解析 .env", `${workDir}/.env`);
+      const envRead = parseEnvReadResult(envReadRaw.stdout);
+      if (envRead.status === "error") {
+        // 复核补丁（缺口 3）：读不了 .env（权限等读错，或 node 本身失败）就无法判定服务会写
+        // 哪些数据根——按「默认拒绝、显式授权」不起服复现，不做任何数据根写入尝试。
         return await stopWithNotice(
-          "【情况说明】issue-to-ready 停止：无法创建复现数据沙箱",
+          "【情况说明】issue-to-ready 停止：无法读取工作目录的 .env，数据根守卫不能判定，拒绝起服复现",
           [
-            "检出 .env 的数据键指向检出之外已存在的目录且未获授权——按「默认拒绝、显式授权」必须沙箱化后才能起服复现",
-            `沙箱目录创建失败：${mk.stderr.slice(-200)}`,
-            "把要授权的数据根路径列入 allowDataRoots 参数（启动确认窗口可见，明示授权）后重跑",
+            `读取 ${workDir}/.env 失败（${envReadRaw.exitCode !== 0 ? `node 退出码 ${envReadRaw.exitCode}${envReadRaw.rejected ? "，world.run 被拒（超时/spawn 失败/输出超限）" : ""}` : `读取出错：${envRead.code}`}）`,
+            "读不了 .env 就无法判定数据根落点——拒绝起服复现（文件不存在是浅克隆的正常情况，照旧不设防；这里是被判定的读错）",
+            usedCheckout ? "回退点：确认本机检出的 .env 对运行用户可读后重跑；或改用一次性浅克隆重跑（浅克隆通常没有 .env）" : "回退点：排查一次性克隆里 .env 的读取问题后重跑",
           ],
           MODELS.flash,
         );
       }
-      sandboxDir = mk.stdout.trim();
-    }
-    // 有界改动核查的时间戳（外部根非空才落；S2 结束后对每个外部根 find -newer）
-    const stampPath = `.scratch/issue-${issueRef}-repro-stamp.md`;
-    if (externalRoots.length > 0) {
-      await runNodeWriteFile("S2 数据根核查时间戳", stampPath, `issue-to-ready S2 数据根改动核查时间戳（${repo}#${issueRef}）\n`);
-    }
-    const dataRootsBlock = dataRootsAskBlock(envParseNote, externalRoots, sandboxDir);
-    // 未授权连用（落点表或核查发现）时的统一收场：报告带核查留痕发布 → 数据安全事件停止。
-    const securityStop = async (bodyText: string, jsonText: string, hits: string[]): Promise<Record<string, unknown>> => {
-      const audit = externalRoots.length > 0 ? await auditDataRootChanges(externalRoots, stampPath) : { lines: [], unauthorizedChanged: [] };
-      const withAudit = audit.lines.length === 0 ? bodyText : `${bodyText}\n\n程序备注（数据根改动核查）：\n${audit.lines.join("\n")}`;
-      await postComment(`【执行处置】复现实跑（S2·第 ${reproSeq} 次尝试·含数据根核查）`, withAudit, MODELS.flash, jsonText);
-      if (madeClone) await runRm("清理临时克隆", ["-rf", workDir]);
-      return await stopWithNotice(
-        "【情况说明】数据安全事件：复现服务连用了未授权数据根，issue-to-ready 停止",
-        [
-          ...hits.map((h) => `未授权数据根连用：${h}`),
-          ...(audit.unauthorizedChanged.length > 0 ? audit.unauthorizedChanged.map((s) => `未授权数据根在复现窗口内出现改动：${s}`) : []),
-          "按数据安全事件停止：请人工核查上述数据根与文件清单，评估是否需要恢复；程序不回滚（回滚同样是对该数据根的写操作）",
-          "复现报告与改动核查已留痕（见上一条【执行处置】评论）",
-          "续跑：处理完后重跑——要授权某数据根把它列入 allowDataRoots 参数；否则复现必须把数据键沙箱化",
-        ],
-        MODELS.flash,
-      );
-    };
-    if (sandboxMode) {
-      log(`P0-1 存在未授权数据根（${externalRoots.filter((r) => !r.authorized).map((r) => r.key).join("、")}）→ 沙箱模式 ${sandboxDir}`);
-    } else if (externalRoots.length > 0) {
-      log(`P0-1 外部数据根全部已授权（${externalRoots.map((r) => r.path).join("、")}）→ 如实落点 + 改动核查`);
-    } else {
-      log(`P0-1 未检出外部数据根（${envParseNote}）`);
-    }
-    // R1 复现（每个尝试全新；dirty 重试同理）
-    let reproduced = false;
-    let reproBody = "";
-    let reproJson = "";
-    let accepted = false;
-    while (!accepted) {
-      reproSeq += 1;
-      const r1 = agent(`复现员-${reproSeq}`, { system: REPRO_SYSTEM, model: MREF.flash });
-      const raw = await r1.ask<string>(reproAsk(workDir, usedCheckout, dataRootsBlock));
-      extractSeq += 1;
-      const got = await obtainFields(r1, raw, [{ key: "reproduced", kind: "bool" }], `复现-verdict提取-${reproSeq}`);
-      if (got === null) {
-        if (madeClone) await runRm("清理临时克隆", ["-rf", workDir]);
-        return await stopWithNotice("【情况说明】issue-to-ready 停止：S2 复现的 verdict 无法解析", ["四层降级链走完仍拿不到 {reproduced}"], MODELS.flash);
+      const envEntries = envRead.status === "ok" ? parseEnvEntries(envRead.text) : [];
+      const envParseNote =
+        envRead.status === "missing"
+          ? "工作目录没有 .env（一次性浅克隆通常没有；未检出数据键）"
+          : envEntries.length === 0
+            ? ".env 存在但没有解析到任何键（空文件或全是注释）"
+            : `解析到 ${envEntries.length} 个键`;
+      // 复核补丁（缺口 3）：候选含相对路径与检出内路径；批量 stat/realpath（检出目录本身
+      // 一并传入取 realpath），「检出内/外」的判定对 realpath 结果做；求不了 realpath 的
+      // 路径按解析出的绝对路径参与判定。批量判定失败时降级为字面值判定（如实注明）。
+      const candPaths = envPathCandidates(envEntries, workDir);
+      const statRun = await runNodePathStats("S2 判定数据根（stat/realpath）", [workDir, ...candPaths]);
+      let pathStats: Record<string, { real: string; isDir: boolean }> = {};
+      let workDirReal = "";
+      if (statRun.exitCode === 0 && statRun.stdout.trim() !== "") {
+        try {
+          pathStats = JSON.parse(statRun.stdout) as Record<string, { real: string; isDir: boolean }>;
+          const wr = pathStats[workDir];
+          if (wr !== undefined && wr.real !== "") workDirReal = normalizePosixPath(wr.real);
+        } catch {
+          pathStats = {};
+        }
       }
-      const afterK = await runGit("S2 前后守卫快照", ["-C", workDir, "status", "--porcelain"]);
-      const afterH = await runGit("S2 前后守卫快照", ["-C", workDir, "status", "--porcelain", "--untracked-files=no"]);
-      const hOk = beforeH.exitCode === 0 && afterH.exitCode === 0 && afterH.stdout === beforeH.stdout;
-      const kOk = beforeK.exitCode === 0 && afterK.exitCode === 0 && afterK.stdout === beforeK.stdout;
-      if (!hOk) {
-        // 零代码改动不变量被破坏：阶段失败（被跟踪文件有差异，性质严重，不自动回滚）
-        const dirtyFiles = diffLinesOf(afterK.exitCode === 0 ? afterK.stdout : "");
-        // P2-9：停前先把本次复现报告发出来，维护者人工核查才有证据（含进程清单与清理结果）
-        await postComment(`【执行处置】复现实跑（S2·第 ${reproSeq} 次尝试）`, got.body, MODELS.flash, got.json);
-        if (madeClone) await runRm("清理临时克隆", ["-rf", workDir]);
+      const envParseNoteFull =
+        candPaths.length > 0 && workDirReal === ""
+          ? `${envParseNote}；realpath 批量判定不可用（按解析出的路径字面值判定，符号链接穿透防护可能缺失）`
+          : envParseNote;
+      const externalRoots = externalDataRoots(envEntries, workDir, workDirReal, pathStats, allowRoots);
+      // 复核补丁（缺口 4）：登记本次运行涉及的外部数据根——运行终态（stopWithNotice /
+      // enterBlocked / 到达 ready 的返回点）补一次改动核查用。
+      if (externalRoots.length > 0) s2DataRoots = externalRoots;
+      const sandboxMode = externalRoots.some((r) => !r.authorized);
+      if (sandboxMode) {
+        const mk = await runNodeMkdirTemp("S2 创建复现数据沙箱");
+        if (mk.exitCode !== 0 || mk.stdout.trim() === "") {
+          return await stopWithNotice(
+            "【情况说明】issue-to-ready 停止：无法创建复现数据沙箱",
+            [
+              "检出 .env 的数据键指向检出之外的目录且未获授权——按「默认拒绝、显式授权」必须沙箱化后才能起服复现",
+              `沙箱目录创建失败：${mk.stderr.slice(-200)}`,
+              "把要授权的数据根路径列入 allowDataRoots 参数（启动确认窗口可见，明示授权）后重跑",
+            ],
+            MODELS.flash,
+          );
+        }
+        sandboxDir = mk.stdout.trim();
+      }
+      // 有界改动核查的时间戳（外部根非空才落；复现返回后与运行终态各对每个外部根 find -newer）
+      const stampPath = `.scratch/issue-${issueRef}-repro-stamp.md`;
+      if (externalRoots.length > 0) {
+        await runNodeWriteFile("S2 数据根核查时间戳", stampPath, `issue-to-ready S2 数据根改动核查时间戳（${repo}#${issueRef}）\n`);
+      }
+      const dataRootsBlock = dataRootsAskBlock(envParseNoteFull, externalRoots, sandboxDir);
+      // 未授权连用（落点表或核查发现）时的统一收场：报告带核查留痕发布 → 数据安全事件停止。
+      //（沙箱与一次性克隆由外层 finally 统一清理，这里不再逐出口删。）
+      const securityStop = async (bodyText: string, jsonText: string, hits: string[]): Promise<Record<string, unknown>> => {
+        const audit = externalRoots.length > 0 ? await auditDataRootChanges(externalRoots, stampPath) : { lines: [], unauthorizedChanged: [] };
+        const withAudit = audit.lines.length === 0 ? bodyText : `${bodyText}\n\n程序备注（数据根改动核查）：\n${audit.lines.join("\n")}`;
+        await postComment(`【执行处置】复现实跑（S2·第 ${reproSeq} 次尝试·含数据根核查）`, withAudit, MODELS.flash, jsonText);
+        return await stopWithNotice(
+          "【情况说明】数据安全事件：复现服务连用了未授权数据根，issue-to-ready 停止",
+          [
+            ...hits.map((h) => `未授权数据根连用：${h}`),
+            ...(audit.unauthorizedChanged.length > 0 ? audit.unauthorizedChanged.map((s) => `未授权数据根在复现窗口内出现改动：${s}`) : []),
+            "按数据安全事件停止：请人工核查上述数据根与文件清单，评估是否需要恢复；程序不回滚（回滚同样是对该数据根的写操作）",
+            "复现报告与改动核查已留痕（见上一条【执行处置】评论）",
+            "续跑：处理完后重跑——要授权某数据根把它列入 allowDataRoots 参数；否则复现必须把数据键沙箱化",
+          ],
+          MODELS.flash,
+        );
+      };
+      if (sandboxMode) {
+        log(`P0-1 存在未授权数据根（${externalRoots.filter((r) => !r.authorized).map((r) => r.key).join("、")}）→ 沙箱模式 ${sandboxDir}`);
+      } else if (externalRoots.length > 0) {
+        log(`P0-1 外部数据根全部已授权（${externalRoots.map((r) => r.path).join("、")}）→ 如实落点 + 改动核查`);
+      } else {
+        log(`P0-1 未检出外部数据根（${envParseNoteFull}）`);
+      }
+      // R1 复现（每个尝试全新；dirty 重试同理）
+      let reproduced = false;
+      let reproBody = "";
+      let reproJson = "";
+      let accepted = false;
+      while (!accepted) {
+        reproSeq += 1;
+        const r1 = agent(`复现员-${reproSeq}`, { system: REPRO_SYSTEM, model: MREF.flash });
+        const raw = await r1.ask<string>(reproAsk(workDir, usedCheckout, dataRootsBlock));
+        extractSeq += 1;
+        const got = await obtainFields(r1, raw, [{ key: "reproduced", kind: "bool" }], `复现-verdict提取-${reproSeq}`);
+        if (got === null) {
+          return await stopWithNotice("【情况说明】issue-to-ready 停止：S2 复现的 verdict 无法解析", ["四层降级链走完仍拿不到 {reproduced}"], MODELS.flash);
+        }
+        const afterK = await runGit("S2 前后守卫快照", ["-C", workDir, "status", "--porcelain"]);
+        const afterH = await runGit("S2 前后守卫快照", ["-C", workDir, "status", "--porcelain", "--untracked-files=no"]);
+        const hOk = beforeH.exitCode === 0 && afterH.exitCode === 0 && afterH.stdout === beforeH.stdout;
+        const kOk = beforeK.exitCode === 0 && afterK.exitCode === 0 && afterK.stdout === beforeK.stdout;
+        if (!hOk) {
+          // 零代码改动不变量被破坏：阶段失败（被跟踪文件有差异，性质严重，不自动回滚）
+          const dirtyFiles = diffLinesOf(afterK.exitCode === 0 ? afterK.stdout : "");
+          // P2-9：停前先把本次复现报告发出来，维护者人工核查才有证据（含进程清单与清理结果）
+          await postComment(`【执行处置】复现实跑（S2·第 ${reproSeq} 次尝试）`, got.body, MODELS.flash, got.json);
+          s2Fails += 1;
+          if (s2Fails >= HANDLER_FAIL_CAP) {
+            return await enterBlocked(
+              `S2 复现后工作目录出现被跟踪文件差异，累计 ${s2Fails} 次（同题 ${HANDLER_FAIL_CAP} 败护栏）`,
+              [
+                `差异文件：${dirtyFiles}`,
+                "零代码改动不变量被破坏；若发生在提供的一次性浅克隆里，克隆已删除",
+                "回退点：恢复工作目录干净（以上差异文件清单）后重跑；复现报告见 issue 上【执行处置】复现实跑评论",
+              ],
+              MODELS.flash,
+              currentLabel,
+            );
+          }
+          return await stopWithNotice(
+            "【情况说明】issue-to-ready 停止：S2 复现破坏了零代码改动不变量",
+            [
+              "复现前后 git status --porcelain --untracked-files=no 出现差异",
+              `差异文件：${dirtyFiles}`,
+              usedCheckout ? "该目录是本机检出，程序按只读守卫不回滚，请人工核查" : "一次性浅克隆已删除",
+              "复现报告已先行发出（见上一条【执行处置】复现实跑评论），含进程清单与清理结果",
+              "回退点：恢复工作目录干净（以上差异文件清单）后重跑",
+            ],
+            MODELS.flash,
+          );
+        }
+        if (!kOk) {
+          // 只读守卫差异（未跟踪文件变化）：重试一次，再犯即停
+          const dirtyFiles = diffLinesOf(afterK.stdout);
+          // P2-9：本尝试的复现报告先发出来留痕
+          await postComment(`【执行处置】复现实跑（S2·第 ${reproSeq} 次尝试）`, got.body, MODELS.flash, got.json);
+          if (s2DirtyRetries < 1) {
+            s2DirtyRetries += 1;
+            log(`S2 工作目录出现未跟踪文件差异（${dirtyFiles}），按护栏重试一次`);
+            continue;
+          }
+          return await stopWithNotice(
+            "【情况说明】issue-to-ready 停止：S2 工作目录前后不一致（重试后仍不干净）",
+            [
+              `差异文件：${dirtyFiles}`,
+              usedCheckout ? "该目录是本机检出，程序按只读守卫不回滚，请人工核查" : "一次性浅克隆已删除",
+              "复现报告已先行发出（见上一条【执行处置】复现实跑评论），含进程清单与清理结果",
+              "回退点：恢复工作目录干净（以上差异文件清单）后重跑",
+            ],
+            MODELS.flash,
+          );
+        }
+        // ── v0.5（P0-1）：落点表程序校验（「不能只靠提示词」）──
+        // 缺表 / 沙箱模式落点违规 / 缺阳性对照 → 定向重问一次，仍不过不接受复现结论（停止并
+        // 指明原因）；连到未授权数据根 → 不重问（写入可能已发生），走数据安全事件收场。
+        let bodyNow = got.body;
+        let jsonNow = got.json;
+        let reproducedNow = fieldBoolOr(got.fields, "reproduced", false);
+        let landing = landingTableProblems(bodyNow, externalRoots, sandboxDir, reproducedNow);
+        if (landing.unauthorizedHits.length > 0) {
+          return await securityStop(bodyNow, jsonNow, landing.unauthorizedHits);
+        }
+        if (landing.problems.length > 0) {
+          const retryRaw = await r1.ask<string>(reproRetryAsk(landing.problems, sandboxMode));
+          extractSeq += 1;
+          const gotRetry = await obtainFields(r1, retryRaw, [{ key: "reproduced", kind: "bool" }], `复现-verdict提取-${reproSeq}-落点`);
+          if (gotRetry !== null) {
+            const reproducedRetry = fieldBoolOr(gotRetry.fields, "reproduced", false);
+            const landingRetry = landingTableProblems(gotRetry.body, externalRoots, sandboxDir, reproducedRetry);
+            if (landingRetry.unauthorizedHits.length > 0) {
+              // 重问后如实交代了未授权连用——按数据安全事件处理
+              return await securityStop(gotRetry.body, gotRetry.json, landingRetry.unauthorizedHits);
+            }
+            if (landingRetry.problems.length === 0) {
+              bodyNow = gotRetry.body;
+              jsonNow = gotRetry.json;
+              reproducedNow = reproducedRetry;
+              landing = landingRetry;
+            }
+          }
+        }
+        if (landing.problems.length > 0) {
+          // 不接受复现结论：报告留痕（标注未采纳），停止并指明实际没过的校验
+          await postComment(`【执行处置】复现实跑（S2·第 ${reproSeq} 次尝试·落点校验未过，结论不被采纳）`, bodyNow, MODELS.flash, jsonNow);
+          return await stopWithNotice(
+            "【情况说明】issue-to-ready 停止：S2 复现报告未通过数据根落点校验，复现结论不被接受",
+            [
+              "实际没过的校验：",
+              ...landing.problems.map((p) => `  - ${p}`),
+              "程序按「默认拒绝、显式授权」处理：未授权的外部数据根必须沙箱化（沙箱模式 reproduced=true 须附阳性对照，空沙箱的「返回空」与 bug 现象相同不算复现成功）；要授权某数据根，把它列入 allowDataRoots 参数后重跑",
+            ],
+            MODELS.flash,
+          );
+        }
+        accepted = true;
+        reproduced = reproducedNow;
+        reproBody = bodyNow;
+        reproJson = jsonNow;
+      }
+      // v0.5（P0-1）：有界改动核查（外部根非空时）——授权根的改动清单写进复现评论（如实披露）；
+      // 未授权根出现改动按数据安全事件停止。核查超时/失败只写「未能核查」，不算致命。
+      //（复核补丁缺口 4：复现员忘停服务时本次仍查得到的写入由运行终态的补查兜住。）
+      let reproFinalBody = reproBody;
+      if (externalRoots.length > 0) {
+        const audit = await auditDataRootChanges(externalRoots, stampPath);
+        reproFinalBody = `${reproBody}\n\n程序备注（数据根改动核查）：\n${audit.lines.join("\n")}`;
+        if (audit.unauthorizedChanged.length > 0) {
+          return await securityStop(reproFinalBody, reproJson, audit.unauthorizedChanged);
+        }
+      }
+      if (!(await postComment("【执行处置】复现实跑（S2）", reproFinalBody, MODELS.flash, reproJson))) {
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：S2 复现报告评论发布失败", ["gh issue comment 退出码非 0 或 world.run 被拒"], MODELS.flash);
+      }
+      if (reproduced) {
+        s2Fails = 0;
+        if (!(await moveToHead())) {
+          return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", ["reproducing → proposal 迁移被 gh 拒绝"], MODELS.flash);
+        }
+      } else {
+        // 复现不了 ≠ 没有 bug：附差异退回 S1 补信息（协作规范 §4.4）
         s2Fails += 1;
         if (s2Fails >= HANDLER_FAIL_CAP) {
           return await enterBlocked(
-            `S2 复现后工作目录出现被跟踪文件差异，累计 ${s2Fails} 次（同题 ${HANDLER_FAIL_CAP} 败护栏）`,
-            [
-              `差异文件：${dirtyFiles}`,
-              "零代码改动不变量被破坏；若发生在提供的一次性浅克隆里，克隆已删除",
-              "回退点：恢复工作目录干净（以上差异文件清单）后重跑；复现报告见 issue 上【执行处置】复现实跑评论",
-            ],
+            `S2 连续 ${s2Fails} 次复现失败（同题 ${HANDLER_FAIL_CAP} 败护栏）`,
+            ["复现报告见 issue 上最新【执行处置】复现实跑评论；差异与版本/环境/数据说明以它为准", "回退点：issue 上最新一条【执行处置】复现实跑评论——按它补全复现步骤与环境信息后重跑"],
             MODELS.flash,
             currentLabel,
           );
         }
-        return await stopWithNotice(
-          "【情况说明】issue-to-ready 停止：S2 复现破坏了零代码改动不变量",
-          [
-            "复现前后 git status --porcelain --untracked-files=no 出现差异",
-            `差异文件：${dirtyFiles}`,
-            usedCheckout ? "该目录是本机检出，程序按只读守卫不回滚，请人工核查" : "一次性浅克隆已删除",
-            "复现报告已先行发出（见上一条【执行处置】复现实跑评论），含进程清单与清理结果",
-            "回退点：恢复工作目录干净（以上差异文件清单）后重跑",
-          ],
-          MODELS.flash,
-        );
-      }
-      if (!kOk) {
-        // 只读守卫差异（未跟踪文件变化）：重试一次，再犯即停
-        const dirtyFiles = diffLinesOf(afterK.stdout);
-        // P2-9：本尝试的复现报告先发出来留痕
-        await postComment(`【执行处置】复现实跑（S2·第 ${reproSeq} 次尝试）`, got.body, MODELS.flash, got.json);
-        if (s2DirtyRetries < 1) {
-          s2DirtyRetries += 1;
-          log(`S2 工作目录出现未跟踪文件差异（${dirtyFiles}），按护栏重试一次`);
-          continue;
-        }
-        if (madeClone) await runRm("清理临时克隆", ["-rf", workDir]);
-        return await stopWithNotice(
-          "【情况说明】issue-to-ready 停止：S2 工作目录前后不一致（重试后仍不干净）",
-          [
-            `差异文件：${dirtyFiles}`,
-            usedCheckout ? "该目录是本机检出，程序按只读守卫不回滚，请人工核查" : "一次性浅克隆已删除",
-            "复现报告已先行发出（见上一条【执行处置】复现实跑评论），含进程清单与清理结果",
-            "回退点：恢复工作目录干净（以上差异文件清单）后重跑",
-          ],
-          MODELS.flash,
-        );
-      }
-      // ── v0.5（P0-1）：落点表程序校验（「不能只靠提示词」）──
-      // 缺表 / 沙箱模式落点违规 / 缺阳性对照 → 定向重问一次，仍不过不接受复现结论（停止并
-      // 指明原因）；连到未授权数据根 → 不重问（写入可能已发生），走数据安全事件收场。
-      let bodyNow = got.body;
-      let jsonNow = got.json;
-      let reproducedNow = fieldBoolOr(got.fields, "reproduced", false);
-      let landing = landingTableProblems(bodyNow, externalRoots, sandboxDir, reproducedNow);
-      if (landing.unauthorizedHits.length > 0) {
-        return await securityStop(bodyNow, jsonNow, landing.unauthorizedHits);
-      }
-      if (landing.problems.length > 0) {
-        const retryRaw = await r1.ask<string>(reproRetryAsk(landing.problems, sandboxMode));
-        extractSeq += 1;
-        const gotRetry = await obtainFields(r1, retryRaw, [{ key: "reproduced", kind: "bool" }], `复现-verdict提取-${reproSeq}-落点`);
-        if (gotRetry !== null) {
-          const reproducedRetry = fieldBoolOr(gotRetry.fields, "reproduced", false);
-          const landingRetry = landingTableProblems(gotRetry.body, externalRoots, sandboxDir, reproducedRetry);
-          if (landingRetry.unauthorizedHits.length > 0) {
-            // 重问后如实交代了未授权连用——按数据安全事件处理
-            return await securityStop(gotRetry.body, gotRetry.json, landingRetry.unauthorizedHits);
-          }
-          if (landingRetry.problems.length === 0) {
-            bodyNow = gotRetry.body;
-            jsonNow = gotRetry.json;
-            reproducedNow = reproducedRetry;
-            landing = landingRetry;
-          }
+        lastReviewBody = "";
+        queue.unshift("S1");
+        s1GapsText = `S2 复现失败退回（第 ${s2Fails} 次）：复现步骤跑不通，差异明细见 issue 上最新【执行处置】复现实跑评论。请据此补全正文的复现步骤与环境信息（提报人原文块保持完整保留）。`;
+        if (!(await moveToHead())) {
+          return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", ["reproducing → clarifying 迁移被 gh 拒绝"], MODELS.flash);
         }
       }
-      if (landing.problems.length > 0) {
-        // 不接受复现结论：报告留痕（标注未采纳），停止并指明实际没过的校验
-        await postComment(`【执行处置】复现实跑（S2·第 ${reproSeq} 次尝试·落点校验未过，结论不被采纳）`, bodyNow, MODELS.flash, jsonNow);
-        if (madeClone) await runRm("清理临时克隆", ["-rf", workDir]);
-        return await stopWithNotice(
-          "【情况说明】issue-to-ready 停止：S2 复现报告未通过数据根落点校验，复现结论不被接受",
-          [
-            "实际没过的校验：",
-            ...landing.problems.map((p) => `  - ${p}`),
-            "程序按「默认拒绝、显式授权」处理：未授权的外部数据根必须沙箱化（沙箱模式 reproduced=true 须附阳性对照，空沙箱的「返回空」与 bug 现象相同不算复现成功）；要授权某数据根，把它列入 allowDataRoots 参数后重跑",
-          ],
-          MODELS.flash,
-        );
-      }
-      accepted = true;
-      reproduced = reproducedNow;
-      reproBody = bodyNow;
-      reproJson = jsonNow;
-    }
-    // v0.5（P0-1）：有界改动核查（外部根非空时）——授权根的改动清单写进复现评论（如实披露）；
-    // 未授权根出现改动按数据安全事件停止。核查超时/失败只写「未能核查」，不算致命。
-    let reproFinalBody = reproBody;
-    if (externalRoots.length > 0) {
-      const audit = await auditDataRootChanges(externalRoots, stampPath);
-      reproFinalBody = `${reproBody}\n\n程序备注（数据根改动核查）：\n${audit.lines.join("\n")}`;
-      if (audit.unauthorizedChanged.length > 0) {
-        return await securityStop(reproFinalBody, reproJson, audit.unauthorizedChanged);
-      }
-    }
-    if (!(await postComment("【执行处置】复现实跑（S2）", reproFinalBody, MODELS.flash, reproJson))) {
-      if (madeClone) await runRm("清理临时克隆", ["-rf", workDir]);
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S2 复现报告评论发布失败", ["gh issue comment 退出码非 0 或 world.run 被拒"], MODELS.flash);
-    }
-    if (madeClone) await runRm("清理临时克隆", ["-rf", workDir]);
-    if (reproduced) {
-      s2Fails = 0;
-      if (!(await moveToHead())) {
-        return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", ["reproducing → proposal 迁移被 gh 拒绝"], MODELS.flash);
-      }
-    } else {
-      // 复现不了 ≠ 没有 bug：附差异退回 S1 补信息（协作规范 §4.4）
-      s2Fails += 1;
-      if (s2Fails >= HANDLER_FAIL_CAP) {
-        return await enterBlocked(
-          `S2 连续 ${s2Fails} 次复现失败（同题 ${HANDLER_FAIL_CAP} 败护栏）`,
-          ["复现报告见 issue 上最新【执行处置】复现实跑评论；差异与版本/环境/数据说明以它为准", "回退点：issue 上最新一条【执行处置】复现实跑评论——按它补全复现步骤与环境信息后重跑"],
-          MODELS.flash,
-          currentLabel,
-        );
-      }
-      lastReviewBody = "";
-      queue.unshift("S1");
-      s1GapsText = `S2 复现失败退回（第 ${s2Fails} 次）：复现步骤跑不通，差异明细见 issue 上最新【执行处置】复现实跑评论。请据此补全正文的复现步骤与环境信息（提报人原文块保持完整保留）。`;
-      if (!(await moveToHead())) {
-        return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", ["reproducing → clarifying 迁移被 gh 拒绝"], MODELS.flash);
-      }
+    } finally {
+      // 复核补丁（缺口 1）：S2 的单点收尾——先删复现沙箱（安全校验，失败只记日志），
+      // 再删一次性克隆。覆盖 try 内的全部退出路径。
+      if (sandboxDir !== "") await removeSandboxDir("S2 收尾清理复现沙箱", sandboxDir);
+      if (madeClone) await runRm("S2 收尾清理临时克隆", ["-rf", workDir]);
     }
   } else if (step === "S3") {
     phase("编制施工方案");
@@ -3247,9 +3529,37 @@ while (queue.length > 0) {
       return await stopWithNotice("【情况说明】issue-to-ready 停止：标签迁移失败", [accepted.kind === "pass" ? "gate → ready 迁移被 gh 拒绝" : `gate → 回退目标迁移被 gh 拒绝`], MODELS.flash);
     }
     if (accepted.kind === "pass") {
+      // 复核补丁（缺口 4）：到达 ready 是运行的终态——对本次运行 S2 涉及过的外部数据根
+      // 补一次改动核查（复现员忘停服务时的后续写入由这里兜住）。发现未授权根有改动在
+      // 最终结论里醒目写出文件清单（程序不回滚）；授权根的改动如实附上；核查超时/失败
+      // 沿用「未能核查」口径，不算致命。
+      const finAudit = await finalDataRootAudit();
+      if (finAudit.lines.length > 0) {
+        await postComment(
+          "【执行处置】数据根改动核查（运行终态）",
+          [
+            `issue-to-ready 已推进到 status:ready。按运行终态口径对本次运行 S2 涉及的外部数据根补一次改动核查（时间戳文件 + find -newer）：`,
+            "",
+            ...finAudit.lines,
+            ...(finAudit.unauthorizedChanged.length > 0
+              ? [
+                  "",
+                  `数据安全警告：下列未授权数据根在复现窗口内出现改动（共 ${finAudit.unauthorizedChanged.length} 项）——程序不回滚，请人工核查文件清单（见上）并评估是否需要恢复：`,
+                  ...finAudit.unauthorizedChanged.map((s) => `- ${s}`),
+                ]
+              : []),
+          ].join("\n"),
+          MODELS.flash,
+          null,
+        );
+      }
+      const auditConclusion =
+        finAudit.lines.length === 0
+          ? ""
+          : ` 运行终态数据根改动核查：${finAudit.lines.length} 项结论${finAudit.unauthorizedChanged.length > 0 ? `，其中未授权数据根改动警告 ${finAudit.unauthorizedChanged.length} 项（程序不回滚，请人工核查）` : ""}，明细见 issue 上【执行处置】数据根改动核查（运行终态）评论。`;
       report({ event: "ready", issue: issueNum, repo, via: "gate", rounds: reviewRound });
       return {
-        conclusion: `${repo}#${issueRef} 已通过 gate，推进到 status:ready（入口 ${entryStatus}，评审 ${reviewRound} 轮，调度 ${steps} 步）。`,
+        conclusion: `${repo}#${issueRef} 已通过 gate，推进到 status:ready（入口 ${entryStatus}，评审 ${reviewRound} 轮，调度 ${steps} 步）。${auditConclusion}`,
         issue: issueNum,
         repo,
         type: issueType,
@@ -3257,7 +3567,7 @@ while (queue.length > 0) {
         to: "ready",
         rounds: reviewRound,
         steps,
-        verified: [...verifiedLines(), "gate 三选一裁决经明文/尾块一致性校验与 ✅ 引用存在性校验"],
+        verified: [...verifiedLines(), "gate 三选一裁决经明文/尾块一致性校验与 ✅ 引用存在性校验", ...(finAudit.lines.length > 0 ? ["运行终态补做数据根改动核查（授权与未授权根逐根结论见 issue 评论）"] : [])],
         notCovered: notCoveredLines(),
       };
     }
