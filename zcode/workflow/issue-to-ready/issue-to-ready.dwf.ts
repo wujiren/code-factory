@@ -18,9 +18,9 @@ args:
 
 // ============================================================================
 // issue-to-ready v0.4 —— 把一个 GitHub issue 按状态机推进到 status:ready
-// 设计源：wujiren/essay-product discussion #126（方案与详细配置，10 节）
+// 设计源：wujiren/essay-common discussion #18（方案与详细配置，10 节）
 //
-// v0.4（按第 1 轮独立检查第 3 次尝试修订，discussion #126#discussioncomment-20280720）：
+// v0.4（按第 1 轮独立检查第 3 次尝试修订，essay-common #18#discussioncomment-20280720）：
 // - P1-1 S1 三字段协议的互斥整体落进程序：elementsComplete=true 而 unfixableNotes 含
 //   「必要要素：」前缀的自相矛盾尾块（v0.3 的对账只看首行↔complete↔missing，该形态会被
 //   当通过放行）由 checklistConsistent 判不一致，走定向重问（文案写明两种改法：确属补不了
@@ -47,7 +47,7 @@ args:
 //   v0.3「world.run 没有标准输入」的不修理由不完整，但换发布命令会牵动瞬时错误的分类，
 //   本轮不动）；N6（外部停止留下「标签已迁、动作没做」的中间态，非脚本缺陷）。
 //
-// v0.3（按第 1 轮独立检查第 2 次尝试修订，discussion #126#discussioncomment-20278758）：
+// v0.3（按第 1 轮独立检查第 2 次尝试修订，essay-common #18#discussioncomment-20278758）：
 // - P0-1 S1 要素核对协议改三字段互斥（elementsComplete / missing / unfixableNotes），
 //   首行裁决与尾块做一致性校验（复用 gate acceptGate 模式：不一致定向重问一次，仍不一致
 //   停），程序三支路由：齐备→通过（notes 留痕不拦）、有可补缺失→打回循环、真缺→blocked。
@@ -78,7 +78,7 @@ args:
 // - 判断节点一律 ask<string>：丰富正文 + 末尾隐藏尾块（<!--verdict {...}-->），
 //   程序只解析尾块做路由；尾块缺失/非法走四层降级链，任何一层不产生新判断。
 //
-// v0.2（按第 1 轮独立检查修订，discussion #126#discussioncomment-20277644）：
+// v0.2（按第 1 轮独立检查修订，essay-common #18#discussioncomment-20277644）：
 // - P1-1 命令层分类重试：读取 / 标签迁移 / 正文写入等幂等命令遇瞬时网络错误
 //   （EOF / timeout / connection reset / HTTP 5xx / 429…）退避重试（最多 3 次尝试）；
 //   发评论非幂等——正文末尾埋隐藏内容指纹标记，重试前取回评论查重，命中不再重发；
@@ -621,7 +621,7 @@ function routeChecklistVerdict(complete: boolean, missing: string[]): "pass" | "
   return "blocked";
 }
 
-// 四层降级链（discussion #126 §5）：正则解析 → 原 agent 重问一次 → Flash 提取兜底 → 停。
+// 四层降级链（essay-common #18 §5）：正则解析 → 原 agent 重问一次 → Flash 提取兜底 → 停。
 // 任何一层都不产生新判断：第 3 层只提取不重判，逐字段要原文引用，对「通过」向
 // 结果（bool 为 true、非负整数）做程序对账（引用必须是原文子串），并标记 extracted。
 async function obtainFields(
@@ -949,7 +949,7 @@ async function precheck(expected: string): Promise<IssueData | string> {
   return d;
 }
 
-// ────────────────────────── 路由表（程序硬编码，discussion #126 §3） ──────────────────────────
+// ────────────────────────── 路由表（程序硬编码，essay-common #18 §3） ──────────────────────────
 function statusOfStep(s: Step): string {
   switch (s) {
     case "S0":
@@ -1098,7 +1098,7 @@ const MARKER_EXTRACT_SYSTEM = [
   "禁止执行任何命令，禁止改任何文件。找不到指定片段时，只回答：未找到",
 ].join("");
 
-// 持久 subagent：仅两处刻意保留上下文（discussion #126 §6）
+// 持久 subagent：仅两处刻意保留上下文（essay-common #18 §6）
 // - P1：S3 编制 = S5 修订同人（修订要记得当初取舍）
 // - V1：评审环前两轮同一评审员（评级标尺一致）；第 3 轮起换全新评审员
 const persistentPlanner = agent("方案编制者", { system: PLANNER_SYSTEM, model: MREF.plan });
@@ -1478,7 +1478,7 @@ async function acceptGate(
       (v === "pass" && plain === "可施工") ||
       (v === "backTo" && plain === "补环节") ||
       (v === "invalid" && plain === "不成立");
-    // P1-4：凡带 ✅ 项的裁决都做引用校验——backTo 同样可能由假 ✅ 驱动（#126 §4 护栏不限于 pass）
+    // P1-4：凡带 ✅ 项的裁决都做引用校验——backTo 同样可能由假 ✅ 驱动（#18 §4 护栏不限于 pass）
     const badRefs = checkGateRefs(got.body, issue.body, issue.comments);
     if (enumOk && consistent && badRefs.length === 0) {
       return { kind: v as GateAccepted["kind"], target: bt, body: got.body, json: got.json };
@@ -1941,7 +1941,7 @@ while (queue.length > 0) {
     const pc = await precheck(currentLabel);
     if (typeof pc === "string") return stopExternal(pc);
     // ── C1 产出 ⇄ 打回修订（v0.2 重构）──
-    // 产出规则：初版每次换全新编制员；打回修订共用当前编制员上下文（discussion #126 §6）。
+    // 产出规则：初版每次换全新编制员；打回修订共用当前编制员上下文（essay-common #18 §6）。
     // 不变量（P1-3）：折叠块校验不过（原文未保留）的正文一律不写 issue——写上会丢提报人
     // 原文；行数标尺只对折叠块校验通过的正文计数，且只作非阻断备注（P1-2），不触发重写。
     let composer: Agent | null = null;

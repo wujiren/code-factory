@@ -1,5 +1,5 @@
 // cases.ts —— 实跑前自测的样例与断言（由 gen.mjs 拼进 snippet 末尾；上方是被抽取的纯声明）。
-// 样例分 11 组，对应独立检查（discussion #126#discussioncomment-20278758）的「可测性清单」
+// 样例分 11 组，对应独立检查（essay-common #18#discussioncomment-20278758）的「可测性清单」
 // 与第 1 轮独立检查第 3 次尝试（discussioncomment-20280720）的修订清单；
 // 标「事故样例」的直接取自 v0.1 / v0.2 / v0.3 实跑暴露的回归，实跑前先拦。
 
