@@ -12,7 +12,7 @@
 
 | workflow | 用途 | 状态 |
 | --- | --- | --- |
-| [`issue-to-ready`](./issue-to-ready/README.md) | 把 GitHub issue 按仓库协作规范的状态机从任意合法状态推进到 `status:ready` | v0.2（按第 1 轮独立检查修订），尚未经 workflow 编译器与实跑验证 |
+| [`issue-to-ready`](./issue-to-ready/README.md) | 把 GitHub issue 按仓库协作规范的状态机从任意合法状态推进到 `status:ready` | v0.3（按第 1 轮独立检查第 2 次尝试修订；v0.2 已编译通过并实跑一次，v0.3 待编译实跑；实跑前自测见其 [selftest/](./issue-to-ready/selftest/README.md)） |
 
 ## 记录放哪
 
@@ -35,3 +35,5 @@
 6. **GitHub GraphQL 连接会间歇性 `EOF`**：读取和幂等写入（标签迁移、正文写入）要按错误类别重试（幂等命令退避重试、非瞬时 4xx 不重试）；发评论非幂等，重试前先按评论正文末尾的隐藏内容指纹取回评论查重，防止重复发（issue-to-ready v0.2 的修法，见其 README「瞬时网络错误」护栏行）。
 7. **workflow 工具的注册时机**：只有用户发送以 `/workflow` 开头的消息后才注册；子 agent 不能启动 workflow（CreateWorkflow 等），只能由主会话启动。
 8. **排查成本和耗时看运行记录**（`GetWorkflowRun`）：里面有每个 subagent 的 token 数、步数和各阶段耗时，不用另加埋点。
+9. **瞬时错误判定必须先看退出码、只看 stderr**：退出码 0 的 stdout 是合法业务数据，不是错误证据——读 issue 全文会含「Network」、提交号十六进制会含「429」，v0.2 对 stderr＋stdout 拼串做子串匹配又不看退出码，成功的命令被当成瞬时失败反复重试（每次白等 7 秒、多发请求、日志留下假失败证据）。数字型标记（429 / 5xx）还要加词边界，否则提交号、端口号的偶然子串照样命中（issue-to-ready v0.3 的修法，见其 README「瞬时网络错误」护栏行）。
+10. **提示词协议不能让同一个字段既表示「缺失」又表示「备注」**：「不算缺失却写进 missing」这类自相矛盾的文字，两种读法都合规，模型会作出两种都合规的输出，程序按该字段路由就会走错分支——v0.2 实跑把要素齐备的 issue 误判成 `status:blocked`。互斥语义必须拆成不同字段（缺失 / 备注 / 总裁决），且「首行明文结论 ↔ 尾块字段」要做一致性校验（复用 gate 的 acceptGate 模式：不一致定向重问一次，仍不一致走降级链），对账一致后才允许路由，不得只凭单一信号。
