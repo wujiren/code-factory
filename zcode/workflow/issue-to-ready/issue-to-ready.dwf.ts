@@ -1,5 +1,5 @@
 /* zcode-workflow
-description: 把 GitHub issue 按仓库协作规范的状态机从任意合法状态推进到 status:ready——意图整理与独立核对（S0）、正文补全与要素核对（S1）、bug 复现实跑（S2）、方案编制（S3）、分级评审与修订循环（S4⇄S5）、gate 流程检查（S6），全程留痕于 issue 评论与标签；判断节点只产「丰富正文＋机器尾块」，状态迁移全部由程序执行。适用于共用该状态机的仓库（essay-product / essay-bulk / essay_to_video）。
+description: 把 GitHub issue 按仓库协作规范的状态机从任意合法状态推进到 status:ready——意图整理与独立核对（S0）、正文补全与要素核对（S1）、bug 复现实跑（S2）、方案编制（S3）、分级评审与修订循环（S4⇄S5）、gate 流程检查（S6），全程留痕于 issue 评论与标签；判断节点只产「丰富正文＋机器尾块」，状态迁移全部由程序执行。维护者【拍板记录】带出的越界内容按协作规范 §7 档二转出（每运行 ≤2 个，程序校验出处与原话）；workflow 仍绝不发【拍板记录】。适用于共用该状态机的仓库（essay-product / essay-bulk / essay_to_video）。
 whenToUse: 当用户要求「把某个 issue 推进到 ready」「跑 issue-to-ready」「按状态机自动推进 issue」并给出仓库与 issue 编号时使用；只做 issue 阶段（S0–S7），不施工、不开 PR、不改代码、绝不发【拍板记录】。
 args:
   repo:
@@ -21,8 +21,59 @@ args:
 */
 
 // ============================================================================
-// issue-to-ready v0.5 —— 把一个 GitHub issue 按状态机推进到 status:ready
+// issue-to-ready v0.6 —— 把一个 GitHub issue 按状态机推进到 status:ready
 // 设计源：wujiren/essay-common discussion #18（方案与详细配置，10 节）
+//
+// v0.6（按第 1 轮独立检查第 5 次尝试修订，essay-common #18#discussioncomment-20298136；
+// 另落 essay-common#26 的两条缺口，规则出处 #18#discussioncomment-20294033）：
+// - P1-1 拍板闭合升级为「时序守卫（程序面）＋评审对照义务（ask 面）＋decisionsChecked 自洽
+//   校验」三道。原检查只查「issue 上存在【拍板记录】首行评论」就放行——#120 反事实链路里
+//   写着「900 过泛跳过」的方案（与维护者拍板直接冲突）会一路走到 ready。v0.6：
+//   ① 时序守卫——issue 上最新的【拍板记录】晚于最新一条【方案审核】（或评审还不存在）时，
+//   说明拍板之后还没有人对照它核过方案，不放行回 S4（S4 0/0 放行点与 gate pass 放行点都查；
+//   独立检查原文写「拍板晚于方案则回 S4」，改按「晚于最近一次评审」——「纯选项式拍板、方案
+//   不用改」的情形若按「晚于方案」判会卡死在回 S4 的循环里）；gate pass 面命中时按协作规范
+//   §8「补环节」的程序化形态打回 proposal-review，发【情况说明】留痕。
+//   ② 评审义务——reviewAsk 加拍板对照项：对照 issue 上全部【拍板记录】逐条核方案一致性，
+//   与拍板记录冲突按协作规范 §5 属方案侧 P0；正文单独一行「拍板对照：<一致|冲突（列条目）|
+//   无【拍板记录】>」，尾块加 decisionsChecked（bool）；程序校验明文行与尾块与拍板记录事实
+//   的自洽（无拍板记录↔「无【拍板记录】」+true、一致↔true、冲突↔false 且冲突必须进 P0
+//   计数），不一致定向重问一次，仍不过正文留痕发布（不带尾块）并停止。
+//   ③ 直达 S6 的条件：0/0 且时序守卫通过且 decisionsChecked=true（#26 的「纯选项式拍板、
+//   方案与拍板一致才直达」）。原有的「方案有挡施工条目且无【拍板记录】→ blocked」不变。
+//   ④ 拍板相关 blocked 的解除说明统一改「改回 status:proposal-review 重跑」——拍板后先让
+//   评审员对着拍板记录核一遍（原 #120 的说明写「改回 status:gate」，靠 gate 检查员语义兜底）。
+// - P1-2 S2 复现失败退回 S1 后 S2 从队列丢失：queue.unshift("S1") 改 unshift("S1", "S2")——
+//   补全信息后重跑复现，走 clarifying → reproducing 合法边（原缺陷：S1 完成后直迁 proposal，
+//   clarifying → proposal 不是 §4.1 合法边，且复现步骤未经验证就编方案）；s2Fails 累计与
+//   3 败护栏不变；差异说明补「补全后将重跑复现」。其余「退回上游」的 unshift 已逐条核对
+//   （见 PR 说明的入口队列与 unshift 关系表）。
+// - essay-common#26 缺口 2（维护者拍板带出越界内容的转出）：方案编制与修订尾块加 spillover
+//   数组（{title, type, decisionCommentId, quote, body}），只允许声明「维护者【拍板记录】里
+//   带出来的越界内容」——程序校验评论 id 存在、该评论首行是【拍板记录】、quote 逐字在评论里
+//   （includesNorm）、正文含拍板原话与回链/出处链接/边界节、§11 占位符在案；任何一项不满足
+//   定向重问一次，仍不过停止并指明原因（不开 issue）。新增 createSpilloverIssue（gh issue
+//   create，命令名字面量），标签 type:<bug|feature> + status:new + source:agent（先 gh label
+//   list 确认目标仓有这些标签，缺的不带并在说明里写明）；护栏：每运行上限 2 个（常量），
+//   同主题已有 open issue 不开新、降级为【情况说明】指向它（gh issue list --search 标题去重），
+//   开 issue 失败 stopWithNotice 不静默；开出后原 issue 发【情况说明】登记去向，方案/修订稿
+//   「范围外事项及去处」节的 {{spill:N}} 占位符由程序回填新 issue 链接。v0.6 只做协作规范 §7
+//   档二（正式 issue 走完整流程），不做档一转办 task。workflow 仍然不写【拍板记录】。
+// - P2-1 从 status:proposal-revising 续跑多跑一轮评审：buildQueue 该分支 [S5,S4,S6] 与 S5
+//   末尾 unshift("S4") 叠加成双 S4（#130 续跑白跑一轮评审约 840 万 token）——入口队列改
+//   [S5,S6]，S5 的 unshift 不动（运行内 S4→S5 路径正确）。
+// - P2-2 非拆分场景的重编不注入既有方案：splitRerunRef 只认拆分型通报，其余中断重跑按
+//   「首次编制」从零重写、旧方案评论成孤儿——放宽为 issue 上存在【方案编制】方案评论即注入
+//   （函数更名 planRerunRef），非拆分注入「在旧方案与拍板记录基础上编制、写明重编原因」。
+// - P2-3 迁移失败的停止说明补人工补救命令模板（按读回标签的三种形态：并存→逐个 DELETE 多余、
+//   零标签→POST 目标、读不回→先 GET 核对）；transition/blocked/ready 等 report 事件补带
+//   读回标签（labels/labelsRead），复盘不再靠时间线考古。
+// - P2-4 评审「每条事实断言自己复现」无上限：改分级——P0/P1 候选意见涉及的事实断言必须
+//   自己复现，其余与上轮已核且本轮未碰的面抽查至多 5 处（对齐 S1 核对的「至多 5 处」先例；
+//   独立性取舍见 PR 说明）；数值写进两个评审 SYSTEM 与 reviewAsk。
+// - 成本：S5 修订换全新 agent（常量 REVISE_FRESH_AGENT，默认开启），材料由程序注入——基线
+//   方案评论链接 + 整篇评审正文 + 拍板记录链接，不再沿用 S3 的持久上下文；原设计「S3 与 S5
+//   同人」是为了「记得当初取舍」，改为外包给 issue 留痕，下一轮拿实跑数据对比。
 //
 // v0.5（按第 1 轮独立检查第 4 次尝试修订，essay-common #18#discussioncomment-20292908）：
 // - P0-1 复现红线不覆盖服务进程写库（已实际发生：复现员起 dev 服务经检出 .env 的数据键
@@ -270,6 +321,13 @@ const REVIEW_CAP = 5;
 const GATE_BACKTO_CAP = 2;
 const HANDLER_FAIL_CAP = 3;
 const STEP_CAP = 30;
+// v0.6（essay-common#26 缺口 2）：拍板越界内容转出的护栏——每次运行最多开 2 个（对齐协作
+// 规范 §7 档一「每轮 ≤2」的预算精神）；同主题已有 open issue 时不新开（spilloverDedupHit）。
+const SPILLOVER_CAP = 2;
+// v0.6（成本改法 2）：S5 修订换全新 agent（不再沿用 S3 的持久上下文，材料由程序注入——
+// 基线方案链接 + 评审正文 + 拍板记录链接）。原设计让 S3 与 S5 同人是为了「记得当初取舍」，
+// 改为外包给 issue 留痕；保留开关便于下一轮拿实跑数据对比（README 版本记录有取舍）。
+const REVISE_FRESH_AGENT = true;
 
 // v0.2（P1-1）：命令层重试与评论去重
 const CMD_RETRY_CAP = 3; // 幂等命令（读取 / 标签迁移 / 正文写入 / 浅克隆）最多 3 次尝试
@@ -306,7 +364,7 @@ interface IssueData {
 }
 interface FieldNeed {
   key: string;
-  kind: "bool" | "int" | "str" | "strlist";
+  kind: "bool" | "int" | "str" | "strlist" | "spillist";
 }
 interface Obtained {
   fields: Record<string, unknown>;
@@ -337,6 +395,23 @@ interface GateUnvalidated {
   body: string;
   json: string | null;
   reasons: string[];
+}
+// v0.6（essay-common#26 缺口 2）：拍板越界内容的转出声明——方案编制（S3）与修订（S5）尾块
+// 的 spillover 数组项。只允许声明「维护者【拍板记录】里带出来的越界内容」：decisionCommentId
+// 必须指向已有【拍板记录】首行评论、quote 必须逐字在该评论里（includesNorm），body 是拟开
+// issue 的正文（必须含拍板原话引用与回链、出处 issue 链接、边界节）。agent 自己发现的越界
+// 问题不在此列——照旧写进方案「范围外事项及去处」等维护者定，不走转出。
+interface SpilloverItem {
+  title: string;
+  type: string; // 程序校验取值：只允许 bug | feature（协作规范 §7 档二）
+  decisionCommentId: string;
+  quote: string;
+  body: string;
+}
+// gh issue list --json title,number,url 的解析结果（标题去重用）。
+interface IssueListHit {
+  title: string;
+  url: string;
 }
 // v0.5（P0-1）：.env 数据键与外部数据根——解析后落在检出之外的数据键是复现写库的风险面：
 // 未授权（不在 allowDataRoots）必须沙箱化，授权才可如实连用并接受改动核查。
@@ -658,6 +733,19 @@ function fieldsValid(fields: Record<string, unknown>, need: FieldNeed[]): boolea
         if (typeof x !== "string") return false;
       }
     }
+    if (n.kind === "spillist") {
+      // v0.6（#26 缺口 2）：结构校验只查「对象数组且五键齐为字符串」；语义校验（type 取值、
+      // 上限、拍板记录出处、原话逐字、正文要素、占位符）由 spilloverProblems 做——重问文案
+      // 要能点名具体哪一项哪里不对，不能只说「结构不对」。
+      if (!Array.isArray(v)) return false;
+      for (const x of v) {
+        if (typeof x !== "object" || x === null || Array.isArray(x)) return false;
+        const o = x as Record<string, unknown>;
+        for (const k of ["title", "type", "decisionCommentId", "quote", "body"]) {
+          if (typeof o[k] !== "string") return false;
+        }
+      }
+    }
   }
   return true;
 }
@@ -665,6 +753,7 @@ function kindName(kind: FieldNeed["kind"]): string {
   if (kind === "bool") return "true/false";
   if (kind === "int") return "非负整数";
   if (kind === "str") return "字符串";
+  if (kind === "spillist") return "对象数组（每项 {title, type, decisionCommentId, quote, body}，五键均为字符串；无转出写 []）";
   return "字符串数组";
 }
 
@@ -765,6 +854,248 @@ function planPendingDecisionFromComment(body: string): boolean | null {
   if (/(必须先拍板|(?<![不非])挡施工|硬前置)/.test(body)) return true;
   if (/待维护者决定/.test(body)) return false;
   return null;
+}
+
+// ────────────────────────── v0.6：拍板闭合（时序守卫 + 评审对照自洽） ──────────────────────────
+// v0.5 只查「issue 上存在【拍板记录】首行评论」就放行（:3526/:3668）——拍板之后有没有人
+// 对照它核过方案完全没查（#120 反事实链路）。v0.6 两道闸：
+// ① 时序守卫（本节，程序面，零语义解析）：最新的【拍板记录】晚于最新一条【方案审核】（或
+//   评审还不存在）→ 拍板之后还没有任何评审对照过方案 → 不放行回 S4。独立检查原文写「拍板
+//   晚于方案则回 S4」，v0.6 按「晚于最近一次评审」实现——若按「晚于方案」判，「纯选项式
+//   拍板、方案不用改」的情形会永远满足「拍板晚于方案」（评审与修订都会再发方案评论之外，
+//   拍板通常在方案之后）而卡死在回 S4 的循环里；「晚于最近一次评审」保证：只要最新一轮
+//   评审在拍板之后做过（评审义务要求它对照拍板记录），即可放行。
+// ② 评审对照义务（ask 面）：reviewAsk 要求逐条对照 + 明文「拍板对照：」行 + 尾块
+//   decisionsChecked，decisionsConsistent 做三方自洽校验（见下）。
+function decisionComments(comments: IssueCommentData[]): IssueCommentData[] {
+  return comments.filter((c) => c.body.trimStart().startsWith("【拍板记录】"));
+}
+// 时序守卫：true = 最新【拍板记录】晚于最新【方案审核】（评审还不存在时 decisionIdx ≥ 0 恒
+// 大于 -1，同样命中——拍板后没有任何评审）。没有拍板记录时恒 false（本守卫不触发；「挡施工
+// 条目无拍板」的 blocked 检查另行处理）。
+function decisionStaleAgainstReview(comments: IssueCommentData[]): boolean {
+  let decisionIdx = -1;
+  let reviewIdx = -1;
+  for (let i = 0; i < comments.length; i++) {
+    const head = comments[i].body.trimStart();
+    if (head.startsWith("【拍板记录】")) decisionIdx = i;
+    if (head.startsWith("【方案审核】")) reviewIdx = i;
+  }
+  return decisionIdx >= 0 && decisionIdx > reviewIdx;
+}
+// 评审正文里的「拍板对照：」明文行——取全文第一个命中（ask 要求单独一行，放在裁决行之后）。
+function decisionCheckPlain(body: string): "一致" | "冲突" | "无【拍板记录】" | "" {
+  const m = body.match(/拍板对照：\s*(一致|冲突|无【拍板记录】)/);
+  return m === null ? "" : (m[1] as "一致" | "冲突" | "无【拍板记录】");
+}
+// 「拍板对照：」明文行 ↔ 尾块 decisionsChecked ↔ issue 上拍板记录事实的三方自洽：
+// - 无拍板记录：行必须是「无【拍板记录】」且 decisionsChecked=true（没有可对照的，视为已核）；
+// - 有拍板记录且对照后无冲突：「一致」+ true；
+// - 有冲突：「冲突」+ false，且冲突按协作规范 §5 属方案侧 P0——必须进 P0 计数（p0 ≥ 1），
+//   否则「冲突」不会推动修订（0/0 放行点只认计数）。
+// 明文行缺失 → 不自洽（定向重问补行）。返回 true 才允许路由。
+function decisionsConsistent(plain: string, checked: boolean, decisionCount: number, p0: number): boolean {
+  if (plain === "无拍板记录") return decisionCount === 0 && checked;
+  if (plain === "一致") return decisionCount >= 1 && checked;
+  if (plain === "冲突") return decisionCount >= 1 && !checked && p0 >= 1;
+  return false;
+}
+// 定向重问（沿用 gateRetryAsk / checklistRetryAsk 的做法）：只修拍板对照行、冲突定级与尾块
+// 的一致性，不重新评审；确实尚未对照的，请它对照后再按规则输出。
+function decisionCheckRetryAsk(plain: string, checked: boolean, decisionCount: number): string {
+  return [
+    "你上一条评审回答未通过「拍板对照」的程序一致性校验（明文行、尾块 decisionsChecked 与 issue 上的拍板记录事实对不上）：",
+    `issue 上【拍板记录】首行评论共 ${decisionCount} 条；你的拍板对照行：${plain === "" ? "（缺行）" : `「拍板对照：${plain}」`}；尾块 decisionsChecked=${String(checked)}。`,
+    "规则：issue 上没有【拍板记录】→ 行写「拍板对照：无【拍板记录】」且 decisionsChecked=true；有拍板记录且逐条对照后无冲突 → 「拍板对照：一致」且 decisionsChecked=true；发现冲突 → 「拍板对照：冲突（逐条列出）」且 decisionsChecked=false，冲突条目必须写成 P0 意见（协作规范 §5：与拍板记录冲突属方案侧 P0）。",
+    "请只修正拍板对照行、冲突条目的定级与尾块的一致性：不要重新评审、不改变已核实的结论；若你确实尚未对照拍板记录，请现在对照后再按规则输出。重新完整输出一次（裁决行＋拍板对照行＋评审正文＋尾块）。不要回显本说明或输出格式说明本身。",
+  ].join("\n");
+}
+
+// ────────────────────────── v0.6：spillover 转出（essay-common#26 缺口 2） ──────────────────────────
+// 只限「维护者【拍板记录】里带出来的越界内容」（维护者 2026-12-10 规则，#18#discussioncomment-
+// 20294033）；agent 自己在评审或编制中发现的越界问题不在此列——不声明 spillover，照旧登记进
+// 方案「范围外事项及去处」等维护者定。v0.6 只做协作规范 §7 档二（正式 issue 走完整流程），
+// 不做档一转办 task；workflow 仍然不写【拍板记录】。
+function parseSpillover(fields: Record<string, unknown>): SpilloverItem[] {
+  const v = fields["spillover"];
+  if (!Array.isArray(v)) return [];
+  const out: SpilloverItem[] = [];
+  for (const x of v) {
+    if (typeof x !== "object" || x === null || Array.isArray(x)) continue;
+    const o = x as Record<string, unknown>;
+    const title = o["title"];
+    const type = o["type"];
+    const decisionCommentId = o["decisionCommentId"];
+    const quote = o["quote"];
+    const body = o["body"];
+    if (typeof title === "string" && typeof type === "string" && typeof decisionCommentId === "string" && typeof quote === "string" && typeof body === "string") {
+      out.push({ title, type, decisionCommentId, quote, body });
+    }
+  }
+  return out;
+}
+// 程序校验（任何一项不满足就不开 issue，定向重问一次，仍不过停止并指明原因）：
+// ① 上限 SPILLOVER_CAP；② type ∈ {bug, feature}；③ decisionCommentId 指向的评论存在且首行是
+// 【拍板记录】；④ quote 逐字在该评论里（includesNorm）；⑤ body 含拍板原话引用、拍板记录回链、
+// 出处 issue 完整链接、「边界（不做什么）」节；⑥ 方案/修订稿「范围外事项及去处」节的
+// {{spill:N}} 占位符在案（程序开出 issue 后回填链接）。
+function spilloverProblems(items: SpilloverItem[], comments: IssueCommentData[], planText: string, targetRepo: string, issueNo: number): string[] {
+  const problems: string[] = [];
+  if (items.length > SPILLOVER_CAP) {
+    problems.push(`spillover 共 ${items.length} 项，超过每次运行上限 ${SPILLOVER_CAP} 个——只保留最需要转出的 ${SPILLOVER_CAP} 项（建议取维护者拍板里最影响边界的），其余在「范围外事项及去处」登记、等维护者定，不声明 spillover`);
+  }
+  for (let i = 0; i < items.length && i < SPILLOVER_CAP; i++) {
+    const it = items[i];
+    const tag = `spillover[${i}]`;
+    if (it.type !== "bug" && it.type !== "feature") {
+      problems.push(`${tag}.type 只允许 bug 或 feature（协作规范 §7 档二按问题性质定类型），当前「${it.type}」`);
+    }
+    const target = comments.find((c) => commentIdOfUrl(c.url) === it.decisionCommentId);
+    if (target === undefined) {
+      problems.push(`${tag}.decisionCommentId=${it.decisionCommentId} 在 issue 评论里找不到——必须是已有【拍板记录】评论的数字 id（转出只允许来自维护者拍板记录，essay-common#26 边界）`);
+    } else {
+      if (!target.body.trimStart().startsWith("【拍板记录】")) {
+        problems.push(`${tag}.decisionCommentId 指向的评论（id ${it.decisionCommentId}）首行不是【拍板记录】——只允许转出维护者拍板记录里带出的越界内容`);
+      }
+      if (!includesNorm(target.body, it.quote)) {
+        problems.push(`${tag}.quote 在该拍板记录里逐字找不到（空白归一后逐字比对）——引用必须逐字摘自评论 id ${it.decisionCommentId} 的原文`);
+      }
+      if (it.body !== "" && !it.body.includes(target.url)) {
+        problems.push(`${tag}.body 缺拍板记录回链（应含该评论完整链接 ${target.url}）`);
+      }
+    }
+    if (!includesNorm(it.body, it.quote)) {
+      problems.push(`${tag}.body 未包含拍板原话引用（quote 要逐字出现在拟开 issue 的正文里）`);
+    }
+    if (!it.body.includes(`github.com/${targetRepo}/issues/${issueNo}`)) {
+      problems.push(`${tag}.body 缺出处 issue 完整链接（应含 https://github.com/${targetRepo}/issues/${issueNo}）`);
+    }
+    if (!it.body.includes("边界") && !it.body.includes("不做什么")) {
+      problems.push(`${tag}.body 缺「边界（不做什么）」节——转出 issue 必须写明不做什么`);
+    }
+    if (!planText.includes(`{{spill:${i + 1}}}`)) {
+      problems.push(`方案正文缺占位符 {{spill:${i + 1}}}——「范围外事项及去处」节要为第 ${i + 1} 项转出写该占位符，程序开出 issue 后回填链接`);
+    }
+  }
+  return problems;
+}
+// 校验不过的定向重问（只修声明与占位符，不重编方案）。
+function spilloverRetryAsk(problems: string[]): string {
+  return [
+    "你上一条回答的 spillover 声明未通过程序校验：",
+    ...problems.map((p, i) => `${i + 1}. ${p}`),
+    "",
+    "边界提醒：只允许转出「维护者【拍板记录】里带出来的越界内容」——decisionCommentId 必须指向已有【拍板记录】首行评论、quote 必须逐字摘自该评论；你在评审或编制中自己发现的越界问题不在此列，不声明 spillover，照旧写进「范围外事项及去处」等维护者定。",
+    "请只修正上面列出的问题（声明字段、拟开 issue 正文、占位符），不重编方案其他部分、不改变已核实的结论。重新完整输出一次（plan 标记包裹的方案全文 + verdict 尾块，尾块字段不变）。不要回显本说明。",
+  ].join("\n");
+}
+// gh 命令参数构造（纯函数，进自测名单；命令名 gh 是字面量，运行时值全在 args）。
+function labelListArgv(targetRepo: string): string[] {
+  return ["label", "list", "-R", targetRepo, "--json", "name", "--jq", ".[].name"];
+}
+function issueSearchArgv(targetRepo: string, title: string): string[] {
+  return ["issue", "list", "-R", targetRepo, "--search", title, "--state", "open", "--json", "title,number,url", "--limit", "20"];
+}
+function spilloverCreateArgv(targetRepo: string, item: SpilloverItem, labels: string[]): string[] {
+  const argv = ["issue", "create", "-R", targetRepo, "--title", item.title, "--body", item.body];
+  for (const l of labels) argv.push("--label", l);
+  return argv;
+}
+// 标签可用性：先确认目标仓有这些标签，没有就不带（missing 由【情况说明】写明）。
+function spilloverLabelsFor(type: string, available: string[] | null): { labels: string[]; missing: string[] } {
+  const wanted = [`type:${type}`, "status:new", "source:agent"];
+  if (available === null) return { labels: [], missing: wanted };
+  return {
+    labels: wanted.filter((l) => available.includes(l)),
+    missing: wanted.filter((l) => !available.includes(l)),
+  };
+}
+function parseIssueList(stdout: string): IssueListHit[] {
+  try {
+    const v: unknown = JSON.parse(stdout);
+    if (!Array.isArray(v)) return [];
+    const out: IssueListHit[] = [];
+    for (const x of v) {
+      if (typeof x !== "object" || x === null || Array.isArray(x)) continue;
+      const o = x as Record<string, unknown>;
+      const t = o["title"];
+      const u = o["url"];
+      if (typeof t === "string" && typeof u === "string") out.push({ title: t, url: u });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+// 同主题去重：gh issue list --search 的结果里，标题归一后相等、或（长度 ≥ 8 时）互相包含即算
+// 同主题——不开新 issue，降级为在原 issue 的【情况说明】里指向它。
+function spilloverDedupHit(openTitles: string[], itemTitle: string): boolean {
+  const t = normalize(itemTitle);
+  if (t === "") return false;
+  for (const raw of openTitles) {
+    const o = normalize(raw);
+    if (o === "") continue;
+    if (o === t) return true;
+    if (t.length >= 8 && o.includes(t)) return true;
+    if (o.length >= 8 && t.includes(o)) return true;
+  }
+  return false;
+}
+// gh issue create 成功时 stdout 是新 issue 的链接。
+function issueUrlOfOutput(stdout: string): string {
+  const m = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+/.exec(stdout);
+  return m === null ? "" : m[0];
+}
+
+// ────────────────────────── v0.6：队列形态（自测锁定用，与循环内 unshift 一一对应） ──────────────────────────
+// 调度循环里的队列操作是就地 unshift（队列被 moveToHead 等闭包共享，必须原地改）。本节两个
+// 纯函数把「退回上游」的形态锁进自测：改循环里的队列操作时必须同步改这里（README 有入口
+// 队列与 unshift 的关系表）。
+// P1-2：S2 复现失败退回 S1——S1 与 S2 都要回到队首之后（S1 补全信息 → S2 重跑复现，走
+// clarifying → reproducing 合法边）。v0.5 只 unshift("S1")，S2 被丢出队列，S1 完成后直接进 S3。
+function queueShapeAfterS2Return(queueAtS2: Step[]): Step[] {
+  const out = queueAtS2.slice();
+  out.unshift("S1", "S2");
+  return out;
+}
+// P2-1：S5 修订完成回 S4 再审（P1 必修必再审）。入口 proposal-revising 队列在 v0.6 改为
+// [S5, S6]（v0.5 的 [S5, S4, S6] 与这里的 unshift 叠加成双 S4，续跑必多跑一轮评审）。
+function queueShapeAfterRevise(queueAtS5: Step[]): Step[] {
+  const out = queueAtS5.slice();
+  out.unshift("S4");
+  return out;
+}
+
+// ────────────────────────── v0.6（P2-3）：迁移失败的人工补救命令模板 ──────────────────────────
+// 按读回标签的三种形态各给可照做的命令（README 停点约定节同步）。值全用实际 repo/issue/目标。
+function moveRemedyCommands(res: MoveStatusResult, targetRepo: string, issueNo: number): string[] {
+  const toLabel = `status:${res.to}`;
+  if (!res.labelsRead) {
+    return [
+      `先读回真实标签核对现状：gh api repos/${targetRepo}/issues/${issueNo} --jq '.labels[].name'`,
+      `按核对结果补打目标标签：gh api -X POST repos/${targetRepo}/issues/${issueNo}/labels -f 'labels[]=${toLabel}'`,
+    ];
+  }
+  const sts = statusLabelsOf(res.labels);
+  if (sts.length === 0) {
+    return [`读回为空（没有任何 status 标签）——补打目标标签：gh api -X POST repos/${targetRepo}/issues/${issueNo}/labels -f 'labels[]=${toLabel}'`];
+  }
+  if (sts.length > 1) {
+    const extra = sts.filter((l) => l !== toLabel);
+    return [
+      `读回到多个 status 标签并存——把多余的逐个摘掉（路径里冒号要 URL 编码），只留 ${toLabel}：`,
+      ...extra.map((l) => `gh api -X DELETE repos/${targetRepo}/issues/${issueNo}/labels/${encodeLabelPath(l)}`),
+    ];
+  }
+  const only = sts[0];
+  if (only !== toLabel) {
+    return [
+      `读回到单个 status 标签但不是目标（${only}）——先补目标、再摘多余：`,
+      `gh api -X POST repos/${targetRepo}/issues/${issueNo}/labels -f 'labels[]=${toLabel}'`,
+      `gh api -X DELETE repos/${targetRepo}/issues/${issueNo}/labels/${encodeLabelPath(only)}`,
+    ];
+  }
+  return [`读回标签已是 ${toLabel}（迁移可能实际已生效）——核对后无需补操作，可直接重跑。`];
 }
 
 // v0.3（P0-1）：把 unfixableNotes 按 UNFIXABLE_PREFIX 分成「真缺的必要要素」与「不影响
@@ -1206,6 +1537,137 @@ async function postCommentCapture(titleLine: string, bodyText: string, modelId: 
 async function postComment(titleLine: string, bodyText: string, modelId: string, tailJson: string | null): Promise<boolean> {
   return (await postCommentCapture(titleLine, bodyText, modelId, tailJson)) !== "";
 }
+
+// ────────────────────────── v0.6（#26 缺口 2）：spillover 转出的执行面 ──────────────────────────
+// 开 issue 用 gh issue create（命令名字面量，满足契约 §16.3）。gh issue create 非幂等
+//（失败重试可能开出重复 issue），故不做命令层重试：失败即停，停止说明提醒人工先核对是否
+// 已被开出、确认未开出再重跑。
+async function createSpilloverIssue(item: SpilloverItem, labels: string[]): Promise<{ ok: boolean; url: string; stderrTail: string }> {
+  const argv = spilloverCreateArgv(repo, item, labels);
+  const r = await runGh(`开转出 issue（${item.title.slice(0, 40)}）`, argv);
+  if (r.exitCode !== 0) return { ok: false, url: "", stderrTail: r.stderr.slice(-500) };
+  const url = issueUrlOfOutput(r.stdout);
+  if (url === "") return { ok: false, url: "", stderrTail: `gh 退出码 0 但 stdout 里取不到新 issue 链接（stdout 尾部：${r.stdout.slice(-200)}）` };
+  return { ok: true, url, stderrTail: "" };
+}
+// S3/S5 共用的 spillover 处理：校验（定向重问一次）→ 去重 → 开 issue（≤SPILLOVER_CAP 个）
+// → 占位符回填 → 原 issue 发【情况说明】登记去向。校验不过（重问后仍不过）或开 issue 失败
+// 返回 stop——方案/修订稿尚未发布（占位符不能带出去），调用点停止并指明原因。
+// 返回的 fields 供调用点覆盖 got.fields/got.json（重问可能修正了 spillover 声明，留痕尾块要一致）。
+type SpilloverOutcome =
+  | { kind: "none"; text: string }
+  | { kind: "done"; text: string; fields: Record<string, unknown> | null; created: SpilloverCreated[]; degraded: SpilloverDegraded[] }
+  | { kind: "stop"; title: string; lines: string[] };
+interface SpilloverCreated {
+  title: string;
+  url: string;
+  decisionCommentId: string;
+}
+interface SpilloverDegraded {
+  title: string;
+  existingUrl: string;
+  decisionCommentId: string;
+}
+let spilloverRepoLabels: string[] | null = null; // 运行级 memo：目标仓标签清单（null = 查不到）
+async function handleSpillover(
+  holder: Agent,
+  raw: string,
+  fields: Record<string, unknown>,
+  payloadText: string,
+  comments: IssueCommentData[],
+  modelId: string,
+): Promise<SpilloverOutcome> {
+  let items = parseSpillover(fields);
+  let text = payloadText;
+  if (items.length === 0) return { kind: "none", text };
+  let problems = spilloverProblems(items, comments, text, repo, issueNum);
+  if (problems.length > 0) {
+    log(`spillover 声明程序校验未过（${problems.length} 项）——定向重问一次`);
+    const retryRaw = await holder.ask<string>(spilloverRetryAsk(problems));
+    const t2 = extractTail(retryRaw);
+    const f2 = t2.json === null ? null : tryParseFields(t2.json);
+    const m2 = extractMarked(retryRaw, PLAN_BEGIN, PLAN_END);
+    const text2 = m2.text.length > 0 ? m2.text : text;
+    const items2 = f2 === null ? [] : parseSpillover(f2);
+    const problems2 = f2 === null ? ["重问回答没有合格的 verdict 尾块"] : spilloverProblems(items2, comments, text2, repo, issueNum);
+    if (problems2.length > 0) {
+      return {
+        kind: "stop",
+        title: "【情况说明】issue-to-ready 停止：spillover 声明未通过程序校验，未开任何 issue",
+        lines: [
+          ...problems2,
+          "",
+          "按 essay-common#26 的边界，程序只允许转出「维护者【拍板记录】里带出来的越界内容」——评论 id 存在、首行是【拍板记录】、原话逐字在评论里，三项齐全才开。校验不过不开 issue；方案/修订稿未发布（避免把占位符发上 issue），可直接重跑。",
+        ],
+      };
+    }
+    items = items2;
+    text = text2;
+    fields = { ...fields, spillover: items2 };
+  }
+  // 标签可用性（每次运行查一次；查不到就不带标签并在说明里写明）
+  if (spilloverRepoLabels === null) {
+    const lr = await runGh("读目标仓标签清单（spillover）", labelListArgv(repo));
+    spilloverRepoLabels = lr.exitCode === 0 ? parseLabelNames(lr.stdout) : null;
+    if (spilloverRepoLabels === null) log("目标仓标签清单读不到——spillover 不带标签开出，去向说明里写明");
+  }
+  const created: SpilloverCreated[] = [];
+  const degraded: SpilloverDegraded[] = [];
+  const missingLabels: string[] = [];
+  for (let i = 0; i < items.length && i < SPILLOVER_CAP; i++) {
+    const it = items[i];
+    // 去重：gh issue list --search 做标题去重；同主题已有 open issue 不开新，降级为指向它。
+    // 检索失败不拦（按无已知重复处理，去向说明里如实写）。
+    let existing: IssueListHit[] = [];
+    const sr = await runGh(`转出去重检索（${it.title.slice(0, 30)}）`, issueSearchArgv(repo, it.title));
+    if (sr.exitCode === 0) existing = parseIssueList(sr.stdout);
+    else log(`去重检索失败（stderr 尾部：${sr.stderr.slice(-200)}）——按无已知重复继续`);
+    const dup = existing.find((e) => spilloverDedupHit([e.title], it.title));
+    if (dup !== undefined) {
+      degraded.push({ title: it.title, existingUrl: dup.url, decisionCommentId: it.decisionCommentId });
+      text = text.replace(`{{spill:${i + 1}}}`, dup.url);
+      continue;
+    }
+    const picked = spilloverLabelsFor(it.type, spilloverRepoLabels);
+    for (const m of picked.missing) {
+      if (!missingLabels.includes(m)) missingLabels.push(m);
+    }
+    const createdRes = await createSpilloverIssue(it, picked.labels);
+    if (!createdRes.ok) {
+      return {
+        kind: "stop",
+        title: "【情况说明】issue-to-ready 停止：转出 issue 创建失败（不静默跳过）",
+        lines: [
+          `第 ${i + 1} 项（${it.title}）gh issue create 失败；gh stderr 尾部：${createdRes.stderrTail === "" ? "（空）" : createdRes.stderrTail}`,
+          `gh issue create 非幂等，程序不做失败重试——请先人工核对该标题是否已被开出（gh issue list -R ${repo} --search "${it.title}" --state open），确认未开出再重跑。`,
+          "方案/修订稿未发布（占位符未回填），可直接重跑。",
+        ],
+      };
+    }
+    created.push({ title: it.title, url: createdRes.url, decisionCommentId: it.decisionCommentId });
+    text = text.replace(`{{spill:${i + 1}}}`, createdRes.url);
+    log(`spillover 已开出：${createdRes.url}`);
+  }
+  // 留痕：原 issue 发【情况说明】登记去向（转出即脱钩：发出后不跟踪后续，协作规范 §6）
+  const noticeLines: string[] = [
+    "workflow 按维护者 2026-12-10 规则（essay-common #18#discussioncomment-20294033）与协作规范 §7 档二，把维护者【拍板记录】里带出的越界内容转出：",
+    "",
+  ];
+  for (const c of created) {
+    noticeLines.push(`- 已开出 ${c.url}（${c.title}）——出处：【拍板记录】评论 id ${c.decisionCommentId}；拍板原话引用与边界见新 issue 正文`);
+  }
+  for (const d of degraded) {
+    noticeLines.push(`- ${d.title}：已有同主题 open issue（${d.existingUrl}），不开新——本项以该 issue 为准（出处：【拍板记录】评论 id ${d.decisionCommentId}）`);
+  }
+  if (missingLabels.length > 0) {
+    noticeLines.push(`- 程序备注：目标仓缺以下标签，开出时未带上（请维护者按需补标）：${missingLabels.join("、")}`);
+  }
+  noticeLines.push("", "方案/修订稿的「范围外事项及去处」节已登记对应条目。本条为情况说明，不请求动作；转出即脱钩，发出后不跟踪后续（协作规范 §6）。");
+  const noticePosted = await postComment("【情况说明】issue-to-ready：拍板越界内容转出登记", noticeLines.join("\n"), modelId, null);
+  if (!noticePosted) log("spillover 去向情况说明发布失败（转出 issue 已开出，不受影响）");
+  report({ event: "spillover", issue: issueNum, repo, created: created.length, degraded: degraded.length, missingLabels });
+  return { kind: "done", text, fields, created, degraded };
+}
 // ────────────────────────── 标签迁移（v0.5 热修：先加、确认、再摘，全走 REST） ──────────────────────────
 // 事故（2026-12-10，essay-product #148/#130）：gh issue edit 用一条命令同时加新标签、摘旧
 // 标签，但 gh 2.106 在服务端把两者作为两个并发的 GraphQL mutation 发出
@@ -1628,7 +2090,12 @@ function buildQueue(status: string, isBug: boolean, transfer: boolean): Step[] {
     case "proposal-review":
       return [...review];
     case "proposal-revising":
-      return ["S5", "S4", "S6"];
+      // v0.6（P2-1）：v0.5 的 ["S5","S4","S6"] 与 S5 末尾的 queue.unshift("S4") 叠加成两个 S4，
+      // 从修订状态续跑必多跑一轮评审（#130 实测白跑约 840 万 token）。S5 完成时的 unshift 恰好
+      // 补上唯一一次 S4，入口只排 S5；运行内 S4→S5 路径不受影响（[S4,S6] → shift S4 → [S6]
+      // → unshift S5 → [S5,S6] → unshift S4 → [S4,S6]）。S5 的 unshift 不改（从评审走进 S5
+      // 的路径是对的）。
+      return ["S5", "S6"];
     case "gate":
       return ["S6"];
     default:
@@ -1715,14 +2182,14 @@ const PLANNER_SYSTEM = [
 
 const LEAD_REVIEWER_SYSTEM = [
   "你是方案评审员，跨轮保持同一把评级标尺。对 issue 里的最新方案做分级评审：P0＝挡方案、必修再审；P1＝必修必再审（无维持、无转出）；P2＝知会补充、不进终止计数。级别锚点以目标仓库现行协作规范 §5 为准，动笔前先读文件，不凭记忆。",
-  "纪律：定级由动作定义、不由形容词；宁可错放 P2 不虚标 P0；上轮定 P2 的条目不得升格回锅，除非出现够到锚点的新事实；每条事实断言自己用只读命令复现，禁止引用编制者的核验结论；每条意见四件套：级别＋漏洞断言＋为什么＋可执行改法。",
+  "纪律：定级由动作定义、不由形容词；宁可错放 P2 不虚标 P0；上轮定 P2 的条目不得升格回锅，除非出现够到锚点的新事实；复现纪律：P0 / P1 候选意见涉及的事实断言必须自己用只读命令复现，其余与上轮已核且本轮未碰的面抽查至多 5 处（不逐条全核），禁止引用编制者的核验结论；每条意见四件套：级别＋漏洞断言＋为什么＋可执行改法。",
   "只读工作：禁止执行任何 gh 写命令，禁止改任何文件。",
   "回答末尾必须有 <!--verdict ...--> 尾块，没有视为未完成。",
 ].join("");
 
 const FRESH_REVIEWER_SYSTEM = [
   "你是全新评审员，没有见过之前的评审轮次，独立判断、不受此前意见影响。对 issue 里的最新方案做分级评审：P0＝挡方案、必修再审；P1＝必修必再审（无维持、无转出）；P2＝知会补充、不进终止计数。级别锚点以目标仓库现行协作规范 §5 为准，动笔前先读文件，不凭记忆。",
-  "纪律：定级由动作定义、不由形容词；宁可错放 P2 不虚标 P0；每条事实断言自己用只读命令复现，禁止引用编制者的核验结论；每条意见四件套：级别＋漏洞断言＋为什么＋可执行改法。",
+  "纪律：定级由动作定义、不由形容词；宁可错放 P2 不虚标 P0；复现纪律：P0 / P1 候选意见涉及的事实断言必须自己用只读命令复现，其余面抽查至多 5 处（不逐条全核），禁止引用编制者的核验结论；每条意见四件套：级别＋漏洞断言＋为什么＋可执行改法。",
   "只读工作：禁止执行任何 gh 写命令，禁止改任何文件。",
   "回答末尾必须有 <!--verdict ...--> 尾块，没有视为未完成。",
 ].join("");
@@ -1918,8 +2385,8 @@ function reproAsk(workDir: string, usedCheckout: boolean, dataRootsBlock: string
     "-->",
   ].join("\n");
 }
-// v0.4（P2-2）：rerunRef 非空表示重编——issue 上已有拆分型【情况说明】与它对应的方案评论
-//（splitRerunRef 检出），planAsk 不再写「首次编制」，改为注入方案评论指针与拍板记录优先级：
+// v0.4（P2-2）：rerunRef 非空表示重编——issue 上已有方案评论（planRerunRef 检出，v0.6 起非
+// 拆分场景同样注入），planAsk 不再写「首次编制」，改为注入方案评论指针与拍板记录优先级：
 // 拍板后重跑时编制在旧方案与拍板记录的基础上进行，不要从零重写（v0.3 拍板后重跑全量重编，
 // #121 一次 497 万 token 大概率白花）。
 function planAsk(rerunRef: string): string {
@@ -1936,49 +2403,70 @@ function planAsk(rerunRef: string): string {
     // v0.5（P1-3）：「挡施工的拍板」有了程序化放行条件——编制者对自己的 §14 措辞可直接判；
     // 评审 0/0 后程序查「pendingDecision 且无【拍板记录】」→ blocked 等拍板（协作规范 §15）。
     "7. 尾块 pendingDecision：方案的「待维护者决定事项」节（§14）是否存在自标「必须先拍板 / 挡施工 / 硬前置」的条目——有就 true（评审通过后程序会停在等拍板，不进 gate），没有就 false；拿不准就 true。",
+    // v0.6（#26 缺口 2）：拍板越界内容转出——只限维护者拍板记录里带出的越界内容，程序校验出处。
+    "8. 尾块 spillover：仅当维护者【拍板记录】里带出了越出本 issue 意图边界的内容时（协作规范 §7 档二另开正式 issue；essay-common#26 规则），才为每一项转出声明一个对象 {title, type, decisionCommentId, quote, body}——title 是拟开 issue 的标题；type 只能是 bug 或 feature；decisionCommentId 是该【拍板记录】评论的数字 id；quote 是逐字摘自该评论的原话；body 是拟开 issue 的完整正文（必须含：拍板原话引用与该拍板记录评论链接、出处 issue 完整链接、「边界（不做什么）」节）。同时在方案「范围外事项及去处」节为第 N 项转出写占位符 {{spill:N}}（程序开出 issue 后回填链接）。你在编制中自己发现的越界问题不在此列——不声明 spillover，照旧写进「范围外事项及去处」等维护者定。每次运行最多转出 2 项，程序校验出处与原话，校验不过不会开出 issue。没有转出就写空数组 []。",
     "输出格式（顺序固定）：不要在正文第一行再写评论标题或标签行（标题由程序加）；单独一行输出 " +
       PLAN_BEGIN +
       "，紧接方案全文（Markdown，将作为 issue 评论原文发出），再单独一行输出 " +
       PLAN_END +
       "；最末尾原样输出尾块：",
     "<!--verdict",
-    '{"done": <true|false>, "splitNeeded": <true|false>, "pendingDecision": <true|false>}',
+    '{"done": <true|false>, "splitNeeded": <true|false>, "pendingDecision": <true|false>, "spillover": []}',
     "-->",
   ].join("\n");
 }
 // v0.4（P2-2）：重编注入的检出——issue 上有拆分型【情况说明】（标题前缀固定）且它之前
 // 存在方案评论（「对应的方案评论」＝拆分通报里引用的上一条【方案编制】施工方案评论）时，
-// 返回注入文本（含方案评论链接与 id）；否则返回空串（首次编制，不注入）。
-function splitRerunRef(comments: IssueCommentData[]): string {
+// 返回注入文本（含方案评论链接与 id）。
+// v0.6（P2-2）：注入条件放宽——非拆分场景的重编（方案已发布后从 status:proposal 续跑等）
+// 同样注入既有方案评论指针与拍板记录，不再按「首次编制」从零重写（旧方案评论不再成孤儿，
+// 版本谱系由正文衔接）。issue 上没有任何方案评论时返回空串（首次编制，不注入）。
+function planRerunRef(comments: IssueCommentData[]): string {
   let noticeIdx = -1;
   for (let i = 0; i < comments.length; i++) {
     if (comments[i].body.startsWith("【情况说明】issue-to-ready：方案检出需拆分")) noticeIdx = i;
   }
-  if (noticeIdx < 0) return "";
-  let planUrl = "";
-  for (let i = 0; i < noticeIdx; i++) {
-    if (comments[i].body.startsWith("【方案编制】施工方案")) planUrl = comments[i].url;
+  if (noticeIdx >= 0) {
+    let planUrl = "";
+    for (let i = 0; i < noticeIdx; i++) {
+      if (comments[i].body.startsWith("【方案编制】施工方案")) planUrl = comments[i].url;
+    }
+    const planId = commentIdOfUrl(planUrl);
+    if (planId !== "") {
+      return `（重跑注入）issue 上已有一版方案：${planUrl}（评论 id ${planId}），以及它之后维护者的拍板记录（如已拍板）。请先通读该方案与拍板记录，在它们的基础上编制：拍板记录优先于旧方案，不要从零重写。`;
+    }
   }
-  const planId = commentIdOfUrl(planUrl);
-  if (planId === "") return "";
-  return `（重跑注入）issue 上已有一版方案：${planUrl}（评论 id ${planId}），以及它之后维护者的拍板记录（如已拍板）。请先通读该方案与拍板记录，在它们的基础上编制：拍板记录优先于旧方案，不要从零重写。`;
+  // v0.6（P2-2）：非拆分重编——issue 上已有【方案编制】方案评论即注入。
+  const planComment = latestPlanComment(comments);
+  if (planComment === null) return "";
+  const planId = commentIdOfUrl(planComment.url);
+  const decisions = decisionComments(comments);
+  const decisionPart = decisions.length === 0 ? "" : `，以及它之后的拍板记录（${decisions.map((d) => d.url).join("、")}）`;
+  return `（重编注入）issue 上已有一版方案：${planComment.url}${planId === "" ? "" : `（评论 id ${planId}）`}${decisionPart}。请先通读该方案${decisions.length === 0 ? "" : "与拍板记录"}，在它们的基础上编制：拍板记录优先于旧方案；如无根本性变化不要从零重写，并在正文写明重编原因。`;
 }
-function reviseAsk(reviewText: string): string {
+// v0.6（成本改法 2）：修订换全新 agent——本 ask 必须自含修订所需材料：基线方案评论链接、
+// 整篇评审正文、拍板记录链接，全部由程序注入（不再依赖 S3 的持久上下文）。
+function reviseAsk(reviewText: string, baselineRef: string, decisionsRef: string): string {
   return [
-    "评审退回，请修订方案。下面是本轮评审的整篇正文（不拆碎）。逐条核实每条意见后决定采纳/部分采纳/不采纳（不因对方是评审就照单全收），再修订方案。",
+    "评审退回，请修订方案。你没有此前编制的上下文，修订所需材料由本指令注入：基线方案（上一版全文，在 issue 上）、本轮评审正文（下方）、拍板记录（如有）。逐条核实每条意见后决定采纳/部分采纳/不采纳（不因对方是评审就照单全收），再修订方案。",
+    "",
+    `【基线方案（上一版）】${baselineRef}`,
+    `【拍板记录】${decisionsRef}`,
     "",
     "【评审正文】",
     reviewText,
     "",
-    "修订要求：写明改了哪些节、哪些节未变；附逐条回应表（每条意见一行：级别/意见摘要/处置/落点）；修订稿仍满足要素要求；P1 级意见必须全部处置；不违背提报人原文与既有拍板。",
+    "修订要求：以基线方案为基础修订（不要从零重写）；写明改了哪些节、哪些节未变；附逐条回应表（每条意见一行：级别/意见摘要/处置/落点）；修订稿仍满足要素要求；P1 级意见必须全部处置；不违背提报人原文与既有拍板。",
     // v0.5（P1-3）：修订碰过 §14 时（新增/删除挡施工条目）pendingDecision 如实更新。
+    // v0.6（#26 缺口 2）：spillover 转出声明与 planAsk 同协议（出处程序校验；占位符 {{spill:N}}）。
+    "尾块 pendingDecision：修订稿「待维护者决定事项」节（§14）存在自标「必须先拍板 / 挡施工 / 硬前置」条目就 true，没有就 false。尾块 spillover：仅当维护者【拍板记录】带出越界内容时按 {title, type, decisionCommentId, quote, body} 逐项声明（type 只能 bug/feature；quote 逐字摘自该拍板记录评论；body 含拍板原话与回链、出处 issue 完整链接、「边界（不做什么）」节），并在「范围外事项及去处」节为第 N 项写 {{spill:N}} 占位符；自己发现的越界问题不声明，最多 2 项；没有就 []。",
     "输出格式（顺序固定）：单独一行输出 " +
       PLAN_BEGIN +
       "，紧接修订后的方案全文，再单独一行输出 " +
       PLAN_END +
       "；最末尾原样输出尾块：",
     "<!--verdict",
-    '{"done": <true|false>, "pendingDecision": <true|false>}',
+    '{"done": <true|false>, "pendingDecision": <true|false>, "spillover": []}',
     "-->",
   ].join("\n");
 }
@@ -2004,12 +2492,17 @@ function reviewAsk(round: number, isFresh: boolean, resumed: boolean, planRef: s
     isReReview
       ? "4. 复审要求：先把上一轮评审的每条意见标「实质回应 / 文字敷衍 / 未回应」，再扫新缺口；增量评审，只重开修订碰过的面，不得对已关闭意见重开（协作规范 §5：禁止升格回锅）。"
       : "4. 初审要求：对方案做独立核验（证据核验表）＋分级意见。",
-    "5. 评审产出：裁决（成立可实施 / 有条件成立 / 不成立）＋证据核验表＋分级意见（每条一条：级别＋漏洞断言＋为什么＋可执行改法）。",
+    // v0.6（P1-1）：拍板对照义务（评审义务的 ask 面）——对照全部拍板记录逐条核方案一致性；
+    // 与拍板记录冲突按协作规范 §5 属方案侧 P0。程序校验明文行与尾块 decisionsChecked 的自洽。
+    "5. 拍板对照：找出 issue 上全部以【拍板记录】为首行的评论，逐条对照最新方案的一致性；与拍板记录冲突按协作规范 §5 属方案侧 P0（必须写成 P0 意见，不得降级为 P1/P2 或只写进叙述）。在正文里单独一行写「拍板对照：<一致 | 冲突（列出冲突条目） | 无【拍板记录】>」——issue 上没有【拍板记录】就写「拍板对照：无【拍板记录】」。尾块 decisionsChecked：已逐条对照且无冲突（含 issue 上没有拍板记录的情形）→ true；发现冲突或未能对照 → false。",
+    // v0.6（P2-4）：评审产出补分级复现纪律——P0/P1 候选必核，其余抽查（对齐 S1 核对的
+    // 「至多 5 处」先例；独立性取舍见 README/PR）。
+    "6. 评审产出：裁决（成立可实施 / 有条件成立 / 不成立）＋证据核验表＋分级意见（每条一条：级别＋漏洞断言＋为什么＋可执行改法）。复现纪律：P0 / P1 候选意见涉及的事实断言必须自己用只读命令复现；其余与上轮已核且本轮未碰的面抽查至多 5 处，不逐条全核；编制者的核验结论仍不采信。",
     // v0.5（P2-2）：#114/#120 四条评审评论首行都重复了 agent 自写的【方案审核】行——标题
     // 由程序加，正文第一行直接写裁决行；不在发布点剥行（第二行带裁决摘要，剥了丢信息）。
-    "输出格式：正文第一行直接写裁决行（如「裁决：有条件成立——P0 0 · P1 2」；不要写「【方案审核】」开头的标签行，评论标题由程序加），随后是评审正文（将作为 issue 评论原文发出），最末尾原样输出尾块：",
+    "输出格式：正文第一行直接写裁决行（如「裁决：有条件成立——P0 0 · P1 2」；不要写「【方案审核】」开头的标签行，评论标题由程序加），随后单独一行输出拍板对照行，其后是评审正文（将作为 issue 评论原文发出），最末尾原样输出尾块：",
     "<!--verdict",
-    '{"p0": <非负整数>, "p1": <非负整数>}',
+    '{"p0": <非负整数>, "p1": <非负整数>, "decisionsChecked": <true|false>}',
     "-->",
   ].join("\n");
 }
@@ -2020,7 +2513,7 @@ function gateAsk(countsRef: string): string {
     `1. 读现行规则（§4.2 要素表与 §8 gate 清单）：${rulesReadHint()}`,
     // v0.5（P1-3）：清单补第 4 查项——对齐协作规范 §15「方案已成待拍板的条目【拍板记录】后
     // 推进到 S6 / S7」（#120 靠检查员越权读 §15 才拦住，照 §8 三查项办事的模型会漏）。
-    `2. 通读 issue 全部材料：gh issue view ${issueRef} -R ${repo} --json title,body,labels,comments；按 §8 清单逐项对照：S1 退出项（§4.2 要素）＋验收映射是否齐全＋是否还有未闭合的 P0/P1＋方案「待维护者决定事项」节（§14）里自标「必须先拍板 / 挡施工 / 硬前置」的条目是否已有【拍板记录】首行评论（协作规范 §15；没有就属「补环节」，打回目标写 blocked 等拍板）。`,
+    `2. 通读 issue 全部材料：gh issue view ${issueRef} -R ${repo} --json title,body,labels,comments；按 §8 清单逐项对照：S1 退出项（§4.2 要素）＋验收映射是否齐全＋是否还有未闭合的 P0/P1＋方案「待维护者决定事项」节（§14）里自标「必须先拍板 / 挡施工 / 硬前置」的条目是否已有【拍板记录】首行评论（协作规范 §15；没有就属「补环节」，打回目标写 blocked 等拍板）＋已有【拍板记录】的，拍板之后是否已有【方案审核】对照核过方案（拍板晚于最近一次评审而无人对照的，同属「补环节」，打回目标写 proposal-review）。`,
     `3. ${checkoutHint()}`,
     `4. 程序注入：最近一轮评审计数——${countsRef}`,
     // v0.5（P2-1）：明文保持 §8「三选一」措辞；等拍板类缺项的打回状态直达 blocked（尾块表达）。
@@ -2394,6 +2887,7 @@ async function stopWithNotice(title: string, lines: string[], activeModel: strin
 // v0.5 热修：标签迁移失败的停止说明统一出口（原先十来处各写一句「迁移被 gh 拒绝」，且
 // 「当前停在」取自脚本自己的认知）。如实写明：失败在哪一步、stderr 尾部、读回的真实标签；
 // 「当前停在」只取读回结果，读不回来就写「读不到真实标签」。程序不回滚（回滚同样是写）。
+// v0.6（P2-3）：补人工补救命令模板——按读回标签的三种形态各给可照做的命令（moveRemedyCommands）。
 async function stopOnMoveFailure(res: MoveStatusResult, activeModel: string): Promise<Record<string, unknown>> {
   return await stopWithNotice(
     "【情况说明】issue-to-ready 停止：标签迁移失败",
@@ -2401,6 +2895,11 @@ async function stopOnMoveFailure(res: MoveStatusResult, activeModel: string): Pr
       `status:${res.from} → status:${res.to} 在「${res.failedStep}」一步最终失败（含重试）。程序不回滚（回滚同样是写操作）：迁移为「先加、确认、再摘」，失败最坏是新旧两个 status 标签并存，不会出现没有 status 标签的中间态。`,
       `gh stderr 尾部：${res.stderrTail === "" ? "（空）" : res.stderrTail}`,
       `读回的 issue 真实标签：${res.labelsRead ? (res.labels.length === 0 ? "（空，无任何标签）" : res.labels.join("、")) : "读不到真实标签（读回失败）"}`,
+      "",
+      "人工补救（可照做；动手前先按上面读回结果确认现状）：",
+      ...moveRemedyCommands(res, repo, issueNum),
+      "",
+      "补好后直接重跑本 workflow——入口按 issue 真实标签断点切入，已完成的环节不会重做。",
     ],
     activeModel,
     realStatusLabel(res),
@@ -2476,7 +2975,8 @@ async function enterBlocked(reason: string, lines: string[], activeModel: string
       ? ""
       : `；数据安全警告：未授权数据根在复现窗口内出现改动（${finAudit.unauthorizedChanged.length} 项，文件清单见 blocked 说明评论，程序不回滚）`;
   const trueStatus = blockedSet ? "blocked" : movedRes.labelsRead && statusLabelsOf(movedRes.labels).length === 1 ? statusOf(movedRes.labels) : "";
-  report({ event: "blocked", issue: issueNum, repo, reason });
+  // v0.6（P2-3）：blocked 事件带读回标签。
+  report({ event: "blocked", issue: issueNum, repo, reason, labels: movedRes.labels, labelsRead: movedRes.labelsRead });
   return {
     conclusion: blockedSet
       ? `${repo}#${issueNum} 已按护栏置为 status:blocked：${reason}${warnSuffix}`
@@ -2642,7 +3142,8 @@ if (transferTask && entryStatus !== "new" && entryStatus !== "clarifying") {
     return await stopOnMoveFailure(movedRes, MODELS.flash);
   }
   log(`${repo}#${issueRef}：status:${entryStatus} → status:ready（转办 task §7 档一）`);
-  report({ event: "ready", issue: issueNum, repo, via: "transfer-task", from: entryStatus });
+  // v0.6（P2-3）：ready 事件带读回标签。
+  report({ event: "ready", issue: issueNum, repo, via: "transfer-task", from: entryStatus, labels: movedRes.labels, labelsRead: movedRes.labelsRead });
   return {
     conclusion: `${repo}#${issueRef} 是三字段齐备的转办 task，从 status:${entryStatus} 切入，按 §7 档一免 S3–S6 直达 status:ready。`,
     issue: issueNum,
@@ -2727,7 +3228,8 @@ async function moveToHead(): Promise<MoveStatusResult> {
   const res = await moveStatus(from, to);
   if (res.ok) {
     log(`${repo}#${issueRef}：status:${from} → status:${to}`);
-    report({ event: "transition", issue: issueNum, repo, from, to });
+    // v0.6（P2-3）：report 事件带读回标签，复盘不再靠时间线考古（短路路径没读回，如实标 false）。
+    report({ event: "transition", issue: issueNum, repo, from, to, labels: res.labels, labelsRead: res.labelsRead });
     currentLabel = to;
   } else {
     log(`标签迁移失败：status:${from} → status:${to}——失败在「${res.failedStep}」；stderr 尾部：${res.stderrTail}；读回标签：${res.labelsRead ? res.labels.join("、") : "读不到真实标签"}`);
@@ -3031,7 +3533,8 @@ while (queue.length > 0) {
     if (!mvS1.ok) return await stopOnMoveFailure(mvS1, MODELS.compose);
     if (transferTask) {
       // 转办 task 三字段齐备（入口已程序校验）：免 S3–S6 直达 ready（协作规范 §7 档一）
-      report({ event: "ready", issue: issueNum, repo, via: "transfer-task" });
+      // v0.6（P2-3）：ready 事件带读回标签（mvS1 为短路时读回为空，如实标 false）。
+      report({ event: "ready", issue: issueNum, repo, via: "transfer-task", labels: mvS1.labels, labelsRead: mvS1.labelsRead });
       return {
         conclusion: `${repo}#${issueRef} 是三字段齐备的转办 task，已按轻流程推进到 status:ready（免 S3–S6）。`,
         issue: issueNum,
@@ -3334,8 +3837,11 @@ while (queue.length > 0) {
           );
         }
         lastReviewBody = "";
-        queue.unshift("S1");
-        s1GapsText = `S2 复现失败退回（第 ${s2Fails} 次）：复现步骤跑不通，差异明细见 issue 上最新【执行处置】复现实跑评论。请据此补全正文的复现步骤与环境信息（提报人原文块保持完整保留）。`;
+        // v0.6（P1-2）：S1 与 S2 都要排回队首——v0.5 只 unshift("S1")，S2 被丢出队列，S1 补全
+        // 信息后直接进 S3（clarifying → proposal 不是 §4.1 合法边，且复现步骤未经验证就编方案）。
+        // 现在补全后重跑复现，走 clarifying → reproducing 合法边；s2Fails 累计与 3 败护栏不变。
+        queue.unshift("S1", "S2");
+        s1GapsText = `S2 复现失败退回（第 ${s2Fails} 次）：复现步骤跑不通，差异明细见 issue 上最新【执行处置】复现实跑评论。请据此补全正文的复现步骤与环境信息（提报人原文块保持完整保留）。补全后将重跑复现（clarifying → reproducing）。`;
         const mvReproC = await moveToHead();
         if (!mvReproC.ok) return await stopOnMoveFailure(mvReproC, MODELS.flash);
       }
@@ -3352,15 +3858,17 @@ while (queue.length > 0) {
     if (typeof pc === "string") return stopExternal(pc);
     const guardBefore = await snapshotCheckout();
     planVersion += 1;
-    // v0.4（P2-2）：重编注入——issue 上已有拆分型【情况说明】与其对应的方案评论时（拍板后
-    // 从 status:proposal 重跑），注入方案评论指针与拍板记录优先级，不再写「首次编制」；
-    // 队列没有 S3（如从 proposal-review 切入）时本函数不被调用，天然不注入。
-    const raw = await persistentPlanner.ask<string>(planAsk(splitRerunRef(pc.comments)));
+    // v0.4（P2-2）+ v0.6（P2-2）：重编注入——拆分型【情况说明】在案时注入其对应的方案评论；
+    // 非拆分场景（方案已发布后从 status:proposal 续跑等）issue 上存在方案评论时同样注入
+    // 既有方案指针与拍板记录，不再按「首次编制」从零重写。队列没有 S3（如从 proposal-review
+    // 切入）时本函数不被调用，天然不注入。
+    const raw = await persistentPlanner.ask<string>(planAsk(planRerunRef(pc.comments)));
     extractSeq += 1;
     const got = await obtainFields(persistentPlanner, raw, [
       { key: "done", kind: "bool" },
       { key: "splitNeeded", kind: "bool" },
       { key: "pendingDecision", kind: "bool" },
+      { key: "spillover", kind: "spillist" },
     ], `方案-verdict提取-${planVersion}`);
     if (got === null) {
       return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案的 verdict 无法解析", ["四层降级链走完仍拿不到 {done, splitNeeded}"], MODELS.plan);
@@ -3385,9 +3893,18 @@ while (queue.length > 0) {
     extractSeq += 1;
     // v0.4（P2-2）：方案全文提取提前到 splitNeeded 分支之前——拆分路径也要先发方案评论
     //（verdict 尾块随方案留痕，v0.3 整份方案塞进【情况说明】、尾块不留 issue）。
-    const payload = await obtainMarked(persistentPlanner, raw, PLAN_BEGIN, PLAN_END, `方案全文提取-${planVersion}`);
+    let payload = await obtainMarked(persistentPlanner, raw, PLAN_BEGIN, PLAN_END, `方案全文提取-${planVersion}`);
     if (payload === null) {
       return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案全文标记缺失", ["<!--plan-begin--> / <!--plan-end--> 标记缺失或不配对，四层降级链走完仍提取不到"], MODELS.plan);
+    }
+    // v0.6（#26 缺口 2）：拍板越界内容转出——先校验、后开 issue、回填 §11 占位符，最后才发布
+    // 方案评论（拆分与否两条路都要走；发布出去的方案里不能留 {{spill:N}} 占位符）。
+    const spill = await handleSpillover(persistentPlanner, raw, got.fields, payload.text, pc.comments, MODELS.plan);
+    if (spill.kind === "stop") return await stopWithNotice(spill.title, spill.lines, MODELS.plan);
+    if (spill.kind === "done") {
+      payload = { text: spill.text, outside: payload.outside };
+      got.fields = spill.fields !== null ? spill.fields : got.fields;
+      got.json = JSON.stringify(got.fields);
     }
     if (splitNeeded) {
       // P1-3：一个 PR 做不完 → 打 status:blocked + 建议拆分，不自动拆（AGENTS 工作流第 6 条、
@@ -3434,7 +3951,8 @@ while (queue.length > 0) {
         null,
       );
       if (!noticePosted) log("拆分通报评论发布失败");
-      report({ event: "blocked", issue: issueNum, repo, reason: "S3 检出一个 PR 做不完，建议拆分" });
+      // v0.6（P2-3）：blocked 事件带读回标签。
+      report({ event: "blocked", issue: issueNum, repo, reason: "S3 检出一个 PR 做不完，建议拆分", labels: movedRes.labels, labelsRead: movedRes.labelsRead });
       return {
         conclusion: blockedSet
           ? `${repo}#${issueRef} 的方案编制检出「一个 PR 做不完」：方案全文已挂【方案编制】评论发出（含 verdict 尾块），另发【情况说明】建议拆分并打 status:blocked（不自动拆，等维护者拍板）。`
@@ -3485,12 +4003,45 @@ while (queue.length > 0) {
     const resumedReview = entryStatus === "proposal-review" || entryStatus === "proposal-revising";
     const raw = await reviewer.ask<string>(reviewAsk(reviewRound, reviewRound >= 3, resumedReview, latestPlanUrl));
     extractSeq += 1;
-    const got = await obtainFields(reviewer, raw, [
+    const REVIEW_NEEDS: FieldNeed[] = [
       { key: "p0", kind: "int" },
       { key: "p1", kind: "int" },
-    ], `评审-verdict提取-第${reviewRound}轮`);
+      { key: "decisionsChecked", kind: "bool" },
+    ];
+    let got = await obtainFields(reviewer, raw, REVIEW_NEEDS, `评审-verdict提取-第${reviewRound}轮`);
     if (got === null) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S4 评审的 verdict 无法解析", ["四层降级链走完仍拿不到 {p0, p1}"], MODELS.compose);
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S4 评审的 verdict 无法解析", ["四层降级链走完仍拿不到 {p0, p1, decisionsChecked}"], MODELS.compose);
+    }
+    // ── v0.6（P1-1）：拍板对照的明文行 ↔ 尾块 decisionsChecked ↔ 拍板记录事实的自洽校验
+    //（沿用定向重问一次的做法；评审正文在校验通过前不发布——「冲突」形态推动 P0 修订、
+    //「一致」形态是 0/0 直达 S6 的必要条件，两者都不允许带病发布）。
+    const decisionCount = decisionComments(pc.comments).length;
+    let plainCheck = decisionCheckPlain(got.body);
+    let checkedField = fieldBoolOr(got.fields, "decisionsChecked", false);
+    let p0Probe = fieldIntOr(got.fields, "p0", -1);
+    if (!decisionsConsistent(plainCheck, checkedField, decisionCount, p0Probe)) {
+      log(`第 ${reviewRound} 轮评审拍板对照自洽未过（明文=${plainCheck === "" ? "缺行" : plainCheck}，decisionsChecked=${String(checkedField)}，拍板记录 ${decisionCount} 条）——定向重问一次`);
+      const retryRaw = await reviewer.ask<string>(decisionCheckRetryAsk(plainCheck, checkedField, decisionCount));
+      extractSeq += 1;
+      const got2 = await obtainFields(reviewer, retryRaw, REVIEW_NEEDS, `评审-verdict提取-第${reviewRound}轮-拍板对照重问`);
+      const plain2 = got2 === null ? "" : decisionCheckPlain(got2.body);
+      const checked2 = got2 === null ? false : fieldBoolOr(got2.fields, "decisionsChecked", false);
+      const p02 = got2 === null ? -1 : fieldIntOr(got2.fields, "p0", -1);
+      if (got2 === null || !decisionsConsistent(plain2, checked2, decisionCount, p02)) {
+        // 校验不过：正文先留痕发布（不带尾块——不得被后续运行当成有效评审解析），再停止并指明原因
+        const salvagePosted = await postComment(`【方案审核】方案评审（第 ${reviewRound} 轮·拍板对照校验未过，结论仅供参考）`, got.body, MODELS.compose, null);
+        if (!salvagePosted) log("评审未过校验正文的留痕评论发布失败");
+        return await stopWithNotice(
+          "【情况说明】issue-to-ready 停止：S4 评审的拍板对照自洽校验未过",
+          [
+            `issue 上【拍板记录】首行评论 ${decisionCount} 条；明文拍板对照行：${plainCheck === "" ? "缺行" : `「拍板对照：${plainCheck}」`}；尾块 decisionsChecked=${String(checkedField)}。定向重问一次后仍未过。`,
+            "自洽规则：无【拍板记录】→「拍板对照：无【拍板记录】」+ decisionsChecked=true；有拍板记录且对照一致 →「一致」+ true；有冲突 →「冲突（列条目）」+ false 且冲突必须列为 P0 意见（协作规范 §5：与拍板记录冲突属方案侧 P0）。",
+            "评审正文已带「拍板对照校验未过，结论仅供参考」标题留痕在 issue 上（不含尾块）。修复后直接重跑即可（入口按标签断点切入）。",
+          ],
+          MODELS.compose,
+        );
+      }
+      got = got2;
     }
     if (!(await postComment(`【方案审核】方案评审（第 ${reviewRound} 轮）`, got.body, MODELS.compose, got.json))) {
       return await stopWithNotice("【情况说明】issue-to-ready 停止：S4 评审评论发布失败", ["gh issue comment 退出码非 0"], MODELS.compose);
@@ -3515,22 +4066,27 @@ while (queue.length > 0) {
       // 推进到 S6 / S7」）；#120 第 2 轮评审明知「唯一放行条件是 D1」仍 0/0 放行，此前只靠
       // gate 检查员越权读 §15 才拦住。pendingDecision 判定不了（null）时保守按有待拍板处理。
       // 拍板闭合用迁移时点的最新评论核对（评审期间维护者可能已拍板）。
+      // ── v0.6（P1-1）：再有时序守卫——最新的【拍板记录】晚于最新【方案审核】（含本轮刚发的
+      // 评审）说明拍板之后还没有人对照它核过方案，不放行回 S4。decisionsChecked=true 已由上面
+      // 的自洽校验保证（0/0 时唯一能过校验的形态就是「一致/无拍板记录」+ true）。
       const freshIssue = await fetchIssue();
       if (freshIssue === null) {
         return await stopWithNotice(
           "【情况说明】issue-to-ready 停止：S4→S6 迁移前无法核对拍板闭合",
-          ["读取 issue 评论失败（gh 调用失败或返回不可解析）——迁移 gate 前必须核对「方案 §14 挡施工条目是否已有【拍板记录】」（协作规范 §15）"],
+          ["读取 issue 评论失败（gh 调用失败或返回不可解析）——迁移 gate 前必须核对「方案 §14 挡施工条目是否已有【拍板记录】」与拍板时序守卫（协作规范 §15）"],
           MODELS.compose,
         );
       }
-      const decisionPosted = freshIssue.comments.some((c) => c.body.startsWith("【拍板记录】"));
+      const decisionPosted = decisionComments(freshIssue.comments).length > 0;
       if (pendingDecision !== false && !decisionPosted) {
         const decisionLines: string[] = [
           pendingDecision === true
             ? "最近一轮评审 P0=0、P1=0，但最新【方案编制】评论的「待维护者决定事项」节（§14）存在自标「必须先拍板 / 挡施工 / 硬前置」的条目，issue 上没有【拍板记录】首行评论——按协作规范 §15，先拍板再进 gate；评审不替代拍板。"
             : "最近一轮评审 P0=0、P1=0，但最新【方案编制】评论缺 pendingDecision 尾块字段、且无法从其「待维护者决定事项」节程序判定是否有挡施工条目——按保守口径不放行（不得默认按「无待拍板」处理）。",
           "回退点：issue 上最新一条【方案编制】评论的「待维护者决定事项」节——维护者按节内条目逐项定案，以【拍板记录】评论为决策记录（协作规范 §4.5：【拍板记录】评论就是决策记录）。",
-          "解除方式（协作规范 §4.1：blocked 解除评论指明回退点）：维护者发【拍板记录】后，把标签改回 status:" + currentLabel + " 重跑——入口按标签断点切入，S4 复核拍板闭合后进 gate；若拍板改变方案走向（如另选了被否项），先改回 status:proposal 重编。",
+          // v0.6（P1-1 改法④）：解除说明统一「改回 status:proposal-review 重跑」——拍板后先让
+          // 评审员对着拍板记录核一遍（原写「改回原状态」，#120 的说明写 gate，靠检查员语义兜底）。
+          "解除方式（协作规范 §4.1：blocked 解除评论指明回退点）：维护者发【拍板记录】后，把标签改回 status:proposal-review 重跑——评审员先对照拍板记录逐条核方案一致性，一致才进 gate；若拍板改变方案走向（如另选了被否项），评审会以「与拍板记录冲突」P0 打回修订（协作规范 §5），无需手动改回 status:proposal。",
         ];
         if (pendingDecision !== true) {
           decisionLines.push("（若确认 §14 无挡施工条目）也可把标签改回 status:proposal 重跑：S3 重新编制会带上 pendingDecision 尾块字段，此后按字段放行。");
@@ -3544,8 +4100,17 @@ while (queue.length > 0) {
           currentLabel,
         );
       }
-      const mvGate = await moveToHead();
-      if (!mvGate.ok) return await stopOnMoveFailure(mvGate, MODELS.compose);
+      // v0.6（P1-1）时序守卫：不放行，回 S4（评审义务要求下一轮对照拍板记录核一致性）。
+      if (decisionStaleAgainstReview(freshIssue.comments)) {
+        log("时序守卫触发（S4 0/0 放行点）：最新【拍板记录】晚于最新【方案审核】——拍板后尚无评审对照，回 S4 重审");
+        report({ event: "decision-guard", issue: issueNum, repo, round: reviewRound });
+        queue.unshift("S4");
+        const mvGuard = await moveToHead();
+        if (!mvGuard.ok) return await stopOnMoveFailure(mvGuard, MODELS.compose);
+      } else {
+        const mvGate = await moveToHead();
+        if (!mvGate.ok) return await stopOnMoveFailure(mvGate, MODELS.compose);
+      }
     } else {
       // 纯计数终止的对面：有 P0/P1 → S5 修订后必再审
       queue.unshift("S5");
@@ -3563,11 +4128,27 @@ while (queue.length > 0) {
       lastReviewBody !== ""
         ? lastReviewBody
         : `（本次运行内没有评审正文：请先用 gh issue view ${issueRef} -R ${repo} --json comments 读 issue 评论，以最新一条【方案审核】评论作为评审正文，再继续。）`;
-    const raw = await persistentPlanner.ask<string>(reviseAsk(reviewText));
+    // ── v0.6（成本改法 2）：修订换全新 agent——不再沿用 S3 的持久上下文（「全历史上下文 ×
+    // 全量重读 × 全文输出」是 S5 修订单步 1400–1950 万 token 的主因），材料由程序注入：基线
+    // 方案评论链接 + 整篇评审正文 + 拍板记录链接。「记得当初取舍」外包给 issue 留痕；
+    // REVISE_FRESH_AGENT=false 时回退 v0.5 行为（persistentPlanner 同人），下一轮拿数据对比。
+    const planner = REVISE_FRESH_AGENT
+      ? agent(`方案修订者-v${planVersion}`, { system: PLANNER_SYSTEM, model: MREF.plan })
+      : persistentPlanner;
+    const baselineRef = latestPlanUrl === ""
+      ? `issue 上最新一条【方案编制】施工方案/方案修订评论（gh issue view ${issueRef} -R ${repo} --json comments 自行找）`
+      : `${latestPlanUrl}${commentIdOfUrl(latestPlanUrl) === "" ? "" : `（评论 id ${commentIdOfUrl(latestPlanUrl)}）`}`;
+    const decisionRefs = decisionComments(pc.comments);
+    const decisionsRef = decisionRefs.length === 0 ? "issue 上暂无【拍板记录】" : decisionRefs.map((d) => d.url).join("、");
+    const raw = await planner.ask<string>(reviseAsk(reviewText, baselineRef, decisionsRef));
     extractSeq += 1;
-    const got = await obtainFields(persistentPlanner, raw, [{ key: "done", kind: "bool" }, { key: "pendingDecision", kind: "bool" }], `修订-verdict提取-${planVersion}`);
+    const got = await obtainFields(planner, raw, [
+      { key: "done", kind: "bool" },
+      { key: "pendingDecision", kind: "bool" },
+      { key: "spillover", kind: "spillist" },
+    ], `修订-verdict提取-${planVersion}`);
     if (got === null) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 修订的 verdict 无法解析", ["四层降级链走完仍拿不到 {done, pendingDecision}"], MODELS.plan);
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 修订的 verdict 无法解析", ["四层降级链走完仍拿不到 {done, pendingDecision, spillover}"], MODELS.plan);
     }
     if (!fieldBoolOr(got.fields, "done", false)) {
       return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 方案修订未完成", ["编制者回报 done=false（未产出修订稿）"], MODELS.plan);
@@ -3576,9 +4157,17 @@ while (queue.length > 0) {
     pendingDecision = fieldBoolOr(got.fields, "pendingDecision", false);
     log(`P1-3 pendingDecision（S5 尾块）：${String(pendingDecision)}`);
     extractSeq += 1;
-    const payload = await obtainMarked(persistentPlanner, raw, PLAN_BEGIN, PLAN_END, `修订全文提取-${planVersion}`);
+    let payload = await obtainMarked(planner, raw, PLAN_BEGIN, PLAN_END, `修订全文提取-${planVersion}`);
     if (payload === null) {
       return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 修订稿标记缺失", ["<!--plan-begin--> / <!--plan-end--> 标记缺失或不配对，四层降级链走完仍提取不到"], MODELS.plan);
+    }
+    // v0.6（#26 缺口 2）：修订稿的 spillover 转出——先校验、后开 issue、回填占位符，再发布。
+    const spill = await handleSpillover(planner, raw, got.fields, payload.text, pc.comments, MODELS.plan);
+    if (spill.kind === "stop") return await stopWithNotice(spill.title, spill.lines, MODELS.plan);
+    if (spill.kind === "done") {
+      payload = { text: spill.text, outside: payload.outside };
+      got.fields = spill.fields !== null ? spill.fields : got.fields;
+      got.json = JSON.stringify(got.fields);
     }
     const roundRef = reviewRound > 0 ? `（回应第 ${reviewRound} 轮评审）` : "（回应运行前的评审意见）";
     // v0.4（P2-3）：修订稿的下一步是「回 S4 再审、不得自当已定案」，挂【方案编制】（与 S1
@@ -3661,12 +4250,14 @@ while (queue.length > 0) {
         notCovered: notCoveredLines(),
       };
     }
-    if (accepted.kind === "pass" && pendingDecision !== false) {
+    let guardBouncedToReview = false;
+    if (accepted.kind === "pass") {
       // v0.5（P1-3）：ready 的放行条件含拍板闭合——程序兜底，不依赖 gate 检查员自觉对照 §15
       //（ask 已补第 4 查项，但「换个只照清单办事的模型就漏到 ready」的口子要在程序上焊死）。
       const freshIssue = await fetchIssue();
-      const decisionPosted = freshIssue !== null && freshIssue.comments.some((c) => c.body.startsWith("【拍板记录】"));
-      if (!decisionPosted) {
+      const decisionsAtGate = freshIssue === null ? [] : decisionComments(freshIssue.comments);
+      const decisionPosted = decisionsAtGate.length > 0;
+      if (pendingDecision !== false && !decisionPosted) {
         return await enterBlocked(
           pendingDecision === true
             ? "gate 判「可施工」，但方案 §14 存在自标「挡施工」的待拍板条目且 issue 上没有【拍板记录】——按协作规范 §15 程序不予放行，停在等拍板"
@@ -3674,11 +4265,35 @@ while (queue.length > 0) {
           [
             "明细以 issue 上最新一条【流程检查】gate 流程检查评论与最新一条【方案编制】评论的「待维护者决定事项」节为准。",
             "回退点：维护者按 §14 条目逐项定案，以【拍板记录】评论为决策记录（协作规范 §4.5）。",
-            `解除方式：发【拍板记录】后把标签改回 status:${currentLabel} 重跑；若拍板改变方案走向，先改回 status:proposal 重编。`,
+            // v0.6（P1-1 改法④）：解除说明统一「改回 status:proposal-review 重跑」——拍板后
+            // 先让评审员对着拍板记录核一遍，一致再走 gate。
+            "解除方式：发【拍板记录】后把标签改回 status:proposal-review 重跑——评审员先对照拍板记录核方案一致性，一致再走 gate；若拍板改变方案走向，评审会以「与拍板记录冲突」P0 打回修订（协作规范 §5）。",
           ],
           MODELS.flash,
           currentLabel,
         );
+      }
+      // ── v0.6（P1-1）时序守卫（gate 面）：最新的【拍板记录】晚于最新【方案审核】说明拍板之后
+      // 还没有人对照它核过方案（典型：从 status:gate 续跑、拍板发生在末轮评审之后）——程序按
+      // 协作规范 §8「补环节」的程序化形态把 gate 打回 proposal-review，先让评审员对照拍板记录
+      // 核一致性，再走 gate（终止性：下一轮评审在拍板之后做，守卫即通过）。
+      if (freshIssue !== null && decisionPosted && decisionStaleAgainstReview(freshIssue.comments)) {
+        const guardNotice = await postComment(
+          "【情况说明】issue-to-ready：gate 程序打回评审（拍板时序守卫）",
+          [
+            "gate 裁决为「可施工」，但程序时序守卫不放行：issue 上最新的【拍板记录】晚于最新一条【方案审核】评论——拍板之后还没有任何评审对照它核过方案一致性（协作规范 §5：与拍板记录冲突属方案侧 P0）。",
+            "处置：程序按 §8「补环节」的程序化形态把 issue 从 status:gate 打回 status:proposal-review，评审员先对照全部【拍板记录】逐条核方案一致性，一致后重新走 gate。程序不代替维护者解读拍板内容，语义一致性由评审对照承担。",
+            "本条为情况说明，不请求动作；gate 评论的清单与欠账仍有效。",
+          ].join("\n"),
+          MODELS.flash,
+          null,
+        );
+        if (!guardNotice) log("时序守卫情况说明发布失败");
+        report({ event: "decision-guard", issue: issueNum, repo, at: "gate" });
+        queue.length = 0;
+        queue.push("S4", "S6");
+        log("时序守卫触发（gate pass 面）：打回 status:proposal-review 重审，新队列 S4 → S6");
+        guardBouncedToReview = true;
       }
     }
     if (accepted.kind === "backTo") {
@@ -3692,7 +4307,8 @@ while (queue.length > 0) {
           [
             "明细以 issue 上最新一条【流程检查】gate 流程检查评论为准——其清单与欠账列明缺哪一项、谁欠、缺什么。",
             "回退点：该 gate 评论的「欠账」节——维护者按它补【拍板记录】或补对应环节（协作规范 §8：补环节 X，指明缺哪一项）。",
-            `解除方式：处理完后把标签改回 status:${currentLabel} 重跑（入口按标签断点切入，S6 重新检查）。`,
+            // v0.6（P1-1 改法④）：等拍板类 blocked 的解除说明统一「改回 status:proposal-review 重跑」。
+            "解除方式：处理完后把标签改回 status:proposal-review 重跑——拍板后先让评审员对照拍板记录核一遍方案一致，再进 gate（入口按标签断点切入）。",
           ],
           MODELS.flash,
           currentLabel,
@@ -3715,7 +4331,7 @@ while (queue.length > 0) {
     }
     const mvExit = await moveToHead();
     if (!mvExit.ok) return await stopOnMoveFailure(mvExit, MODELS.flash);
-    if (accepted.kind === "pass") {
+    if (accepted.kind === "pass" && !guardBouncedToReview) {
       // 复核补丁（缺口 4）：到达 ready 是运行的终态——对本次运行 S2 涉及过的外部数据根
       // 补一次改动核查（复现员忘停服务时的后续写入由这里兜住）。发现未授权根有改动在
       // 最终结论里醒目写出文件清单（程序不回滚）；授权根的改动如实附上；核查超时/失败
@@ -3744,7 +4360,8 @@ while (queue.length > 0) {
         finAudit.lines.length === 0
           ? ""
           : ` 运行终态数据根改动核查：${finAudit.lines.length} 项结论${finAudit.unauthorizedChanged.length > 0 ? `，其中未授权数据根改动警告 ${finAudit.unauthorizedChanged.length} 项（程序不回滚，请人工核查）` : ""}，明细见 issue 上【执行处置】数据根改动核查（运行终态）评论。`;
-      report({ event: "ready", issue: issueNum, repo, via: "gate", rounds: reviewRound });
+      // v0.6（P2-3）：ready 事件带读回标签。
+      report({ event: "ready", issue: issueNum, repo, via: "gate", rounds: reviewRound, labels: mvExit.labels, labelsRead: mvExit.labelsRead });
       return {
         conclusion: `${repo}#${issueRef} 已通过 gate，推进到 status:ready（入口 ${entryStatus}，评审 ${reviewRound} 轮，调度 ${steps} 步）。${auditConclusion}`,
         issue: issueNum,
