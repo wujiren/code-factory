@@ -928,6 +928,37 @@ eq(
 );
 eq("v06/spill stdout 无链接返回空串", issueUrlOfOutput("Created issue #156"), "");
 
+// ────────────────── 第 17 组：方案编制/修订的模型开关（planModel，v0.6 增量） ──────────────────
+// D12 对照入口（essay-common 讨论 44）。三条不变量：① 不传参的运行必须是现行 GLM-5.4$max
+// （默认行为不变）；② 非法值必须被拒——静默回落会让对照数据标错模型；③ 署名 id 与模型引用
+// 由同一个键选出（MREF 表含 model() 调用、不进 snippet，两张表同键靠 planModelIdOf 与 MODELS 对读）。
+eq("planModel 不传 → 默认键 plan（现行 GLM-5.4$max）", planModelKeyOf(undefined), "plan");
+eq("planModel 空串 → 默认键 plan", planModelKeyOf(""), "plan");
+eq("planModel null → 默认键 plan", planModelKeyOf(null), "plan");
+eq("planModel glm → plan", planModelKeyOf("glm"), "plan");
+eq("planModel mimo → mimo", planModelKeyOf("mimo"), "mimo");
+eq("planModel 不传不报错", planModelArgCheck(undefined), "");
+eq("planModel 空串不报错", planModelArgCheck(""), "");
+eq("planModel null 不报错", planModelArgCheck(null), "");
+eq("planModel glm 不报错", planModelArgCheck("glm"), "");
+eq("planModel mimo 不报错", planModelArgCheck("mimo"), "");
+isTrue("planModel 大小写不认（MIMO 必须拒）", planModelArgCheck("MIMO") !== "", "区分大小写，不得静默回落");
+isTrue("planModel 前后空白不认（' mimo ' 必须拒）", planModelArgCheck(" mimo ") !== "", "不自动 trim——参数原样生效");
+isTrue("planModel 模型全名不认（mimo-v2.6-pro 必须拒）", planModelArgCheck("mimo-v2.6-pro") !== "", "只认 glm / mimo");
+isTrue("planModel 非字符串拒（数字）", planModelArgCheck(5) !== "", "需要是字符串");
+isTrue("planModel 非字符串拒（数组）", planModelArgCheck(["mimo"]) !== "", "需要是字符串");
+isTrue(
+  "planModel 未知值的报错点名收到的值与合法值",
+  planModelArgCheck("gpt").includes("gpt") && planModelArgCheck("gpt").includes("glm") && planModelArgCheck("gpt").includes("mimo"),
+  "报错要写明收到了什么、只认什么",
+);
+eq("planModel 取值表只有 glm 与 mimo", PLAN_MODEL_VALUES, ["glm", "mimo"]);
+isTrue("planModel 表内每个值都合法", PLAN_MODEL_VALUES.every((v) => planModelArgCheck(v) === ""), "取值表与校验必须一致");
+eq("planModel 默认署名 id＝现行 GLM-5.4$max", planModelIdOf(planModelKeyOf(undefined)), "account:bigmodel-individual-coding-plan/GLM-5.4$max");
+eq("planModel mimo 署名 id 带 $enabled", planModelIdOf("mimo"), "xiaomi-mimo-token-plan/mimo-v2.6-pro$enabled");
+eq("planModel 署名 id 与 MODELS 表同源", [planModelIdOf("plan"), planModelIdOf("mimo")], [MODELS.plan, MODELS.mimo]);
+eq("planModel 两档署名 id 不同（对照数据可按署名区分）", planModelIdOf("plan") !== planModelIdOf("mimo"), true);
+
 // ────────────────────────── 汇总 ──────────────────────────
 log(`selftest：${passed + failed} 个断言，${passed} 过，${failed} 败`);
 return { passed, failed, failures };

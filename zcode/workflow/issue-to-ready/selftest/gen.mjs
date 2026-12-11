@@ -152,6 +152,14 @@ const NAMES = [
   "spilloverCreateArgv",
   "parseIssueList",
   "issueUrlOfOutput",
+  // v0.6 增量（essay-common 讨论 44「D12」）：方案编制/修订的模型开关。MREF 表含 model()
+  // 调用、不进 snippet；两张表同键靠 planModelIdOf 的结果与 MODELS 对读来锁。
+  "PlanModelKey",
+  "PLAN_MODEL_VALUES",
+  "MODELS",
+  "planModelArgCheck",
+  "planModelKeyOf",
+  "planModelIdOf",
 ];
 
 // snippet 禁用的 facade 成员（EvalWorkflowSnippet 里它们不存在，见 SKILL.md §16.6）。
