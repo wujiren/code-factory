@@ -17,10 +17,37 @@ args:
 */
 
 // ============================================================================
-// issue-to-ready v0.3 —— 把一个 GitHub issue 按状态机推进到 status:ready
-// 设计源：wujiren/essay-product discussion #126（方案与详细配置，10 节）
+// issue-to-ready v0.4 —— 把一个 GitHub issue 按状态机推进到 status:ready
+// 设计源：wujiren/essay-common discussion #18（方案与详细配置，10 节）
 //
-// v0.3（按第 1 轮独立检查第 2 次尝试修订，discussion #126#discussioncomment-20278758）：
+// v0.4（按第 1 轮独立检查第 3 次尝试修订，essay-common #18#discussioncomment-20280720）：
+// - P1-1 S1 三字段协议的互斥整体落进程序：elementsComplete=true 而 unfixableNotes 含
+//   「必要要素：」前缀的自相矛盾尾块（v0.3 的对账只看首行↔complete↔missing，该形态会被
+//   当通过放行）由 checklistConsistent 判不一致，走定向重问（文案写明两种改法：确属补不了
+//   的必要要素 → elementsComplete 改 false、首行相应改写；不属于必要要素 → 去掉前缀），
+//   仍不一致走停止路径。
+// - P2-1 S0 核对判不一致 → 打回重整一次（同一整理员带核对评论正文重整，标题 S0·重整，
+//   程序写明取代上一条摘要评论含其 id），再由全新核对员复核（S0·复核）；复核仍不一致 →
+//   指针进 S1＋复核评论末尾程序备注。裁决行模板措辞改为与程序路由一致（不再写「P0 挡
+//   下游」这类程序并不执行的断言）。
+// - P2-2 拆分路径拆两条评论：方案全文挂【方案编制】（含 verdict 尾块留痕），另发简短
+//   【情况说明】通报 blocked（口径对齐 enterBlocked；重跑说明如实——S3 会重新编制）；
+//   重跑时若 issue 上已有拆分通报与对应方案评论，planAsk 注入方案评论指针与拍板记录
+//   优先级，不再写「首次编制」；方案正文首行的重复标签行由程序剥掉（一条评论一个标签）。
+// - P2-3 S5 方案修订评论标签改【方案编制】（原【执行处置】与 §6 语义不符）；
+//   reviewAsk 的双匹配保留一个版本期。
+// - P2-4 发布前剥掉正文末尾 subagent 自写的 AI-Agent 署名行（可连续多行，连同紧邻其上的
+//   --- 分隔线；正文中间提到 AI-Agent 的行不碰），程序追加的权威 footer 保持唯一。
+// - P2-5 行数标尺不再评价：删「偏离标尺」判断与评论备注（softRange 一并删），行数只进
+//   运行日志——超出部分主要是把折叠块证据照录进结构化节，标尺对证据型 bug / task 无区分力。
+// - P2-6 文档同步：README「本版状态」改按版本滚动；selftest 期望以 failed === 0 为准。
+// - N7① 续跑回填的 S0 gaps 加口径提示（早先轮次的结论，按现行口径自行判断是否仍属缺口）。
+// - 不修、记入 PR「未做与后续」：N4（task 类 14 节模板可选化，等维护者定）；N5（S1 核对
+//   的 token 构成未查）；评论发布单 argv（调度方实测 gh api -F body=@file 可直接从文件读参，
+//   v0.3「world.run 没有标准输入」的不修理由不完整，但换发布命令会牵动瞬时错误的分类，
+//   本轮不动）；N6（外部停止留下「标签已迁、动作没做」的中间态，非脚本缺陷）。
+//
+// v0.3（按第 1 轮独立检查第 2 次尝试修订，essay-common #18#discussioncomment-20278758）：
 // - P0-1 S1 要素核对协议改三字段互斥（elementsComplete / missing / unfixableNotes），
 //   首行裁决与尾块做一致性校验（复用 gate acceptGate 模式：不一致定向重问一次，仍不一致
 //   停），程序三支路由：齐备→通过（notes 留痕不拦）、有可补缺失→打回循环、真缺→blocked。
@@ -39,7 +66,9 @@ args:
 // - 新增 selftest/（实跑前自测）：gen.mjs 从本脚本抽取纯声明与 cases.ts 拼成 snippet，
 //   实跑前用 EvalWorkflowSnippet 先跑样例（覆盖两轮事故的直接样例），见 selftest/README.md。
 // - P2-4 不修：评论发布仍走单个 argv——world.run 没有标准输入，保留 --body-file +
-//   临时文件保险带的做法；正文写入本身已是 --body-file。
+//   临时文件保险带的做法；正文写入本身已是 --body-file。（v0.4 注：调度方实测
+//   `gh api -F body=@file` 能直接从文件读参数，上述不修理由不完整；换发布命令会牵动
+//   瞬时错误的分类，本轮不动，记为后续。）
 //
 // 边界：
 // - 只做 issue 阶段（S0–S7）。施工（S8 起）不碰：不建分支、不开 PR、不改代码。
@@ -49,7 +78,7 @@ args:
 // - 判断节点一律 ask<string>：丰富正文 + 末尾隐藏尾块（<!--verdict {...}-->），
 //   程序只解析尾块做路由；尾块缺失/非法走四层降级链，任何一层不产生新判断。
 //
-// v0.2（按第 1 轮独立检查修订，discussion #126#discussioncomment-20277644）：
+// v0.2（按第 1 轮独立检查修订，essay-common #18#discussioncomment-20277644）：
 // - P1-1 命令层分类重试：读取 / 标签迁移 / 正文写入等幂等命令遇瞬时网络错误
 //   （EOF / timeout / connection reset / HTTP 5xx / 429…）退避重试（最多 3 次尝试）；
 //   发评论非幂等——正文末尾埋隐藏内容指纹标记，重试前取回评论查重，命中不再重发；
@@ -301,15 +330,14 @@ function hasTransferFields(body: string): boolean {
     transferFieldOk(body, /验收(口径)?[:：]/)
   );
 }
-function softRange(issueType: string): [number, number] | null {
-  if (issueType === "bug") return [5, 12];
-  if (issueType === "feature") return [12, 60];
-  if (issueType === "task" || issueType === "chore" || issueType === "docs") return [1, 10];
-  return null;
-}
 // v0.2（P1-3）：只数传入文本的非空行（剔除隐藏注释）。提报人原文折叠块由程序先行剥离
 // （verifyOriginalBlock → structured），这里不再自己剥 <details>——折叠块校验没过的正文
 // 根本走不到计数，杜绝「折叠块缺失导致原文被计入、行数误判」。
+// v0.4（P2-5）：软标尺区间（bug [5,12] / feature [12,60] / task [1,10] 的 softRange）与
+// 「偏离标尺」备注已删——两次实跑全部超尺（#120 剥离折叠块后 67 行、#114 30 行、#121 31 行
+// 界内），超出部分主要是把折叠块里的证据（边界对照表、复现步骤、期望实际）照录进结构化节
+// 让结构化节自含，四节骨架本身是 §4.2 要求；标尺对证据型 bug / task 没有区分力，而备注按
+// 设计永不触发动作，连续失真后已无信息量。行数只记运行日志，不评价。
 function countSoftLines(structuredText: string): number {
   const stripped = structuredText.replace(/<!--[\s\S]*?-->/g, "");
   let n = 0;
@@ -502,6 +530,55 @@ function stripVerdictBlocks(text: string): string {
   return text.replace(/<!--verdict[\s\S]*?-->/g, "").replace(/\n{3,}/g, "\n\n").trim();
 }
 
+// v0.4（P2-4）：剥掉正文末尾 subagent 按自己习惯写出的 AI-Agent 署名行——程序在 postComment
+// 末尾追加唯一权威 footer，双署名双模型名对「模型复盘」是噪音（v0.3 三次实跑每条评论双
+// footer）。只剥末尾：从最后一个非空行起、可连续剥多行署名（**AI-Agent**: … / AI-Agent: …），
+// 连同紧邻其上的 --- 分隔线；正文中间提到 AI-Agent 的行不是末尾署名，不碰。
+function stripTrailingAgentFooter(text: string): string {
+  const lines = text.split("\n");
+  let end = lines.length;
+  while (end > 0 && lines[end - 1].trim() === "") end -= 1;
+  let stripped = false;
+  while (end > 0 && /^\*{0,2}AI-Agent\*{0,2}\s*[：:]/.test(lines[end - 1].trim())) {
+    end -= 1;
+    stripped = true;
+  }
+  if (stripped) {
+    while (end > 0 && lines[end - 1].trim() === "") end -= 1;
+    if (end > 0 && /^-{3,}\s*$/.test(lines[end - 1].trim())) end -= 1;
+  }
+  return lines.slice(0, end).join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+// v0.4（P2-2）：一条评论只留一个首行标签——subagent 爱在正文第一行再写一个标签行（#121
+// 实跑：方案正文首行是「【方案编制】施工方案（S3）…」，程序加标题后成了重复标签）。发布
+// 方案评论前剥掉正文开头的标签行：跳过开头空行后，第一行若以六个评论标签之一开头就整行
+// 剥掉；只剥开头——正文中间的【…】行（如 gate 的「【流程检查】结论：…」）是内容，不碰，
+// 所以本函数只在方案评论的发布点调用，不进 postComment。
+function stripLeadingLabelLine(text: string): string {
+  const lines = text.split("\n");
+  let i = 0;
+  while (i < lines.length && lines[i].trim() === "") i += 1;
+  const first = i < lines.length ? lines[i] : "";
+  if (/^【(方案编制|方案审核|执行处置|情况说明|流程检查|拍板记录)】/.test(first.trim())) {
+    return lines.slice(i + 1).join("\n").trim();
+  }
+  return text.trim();
+}
+
+// v0.4（P2-1/P2-2）：从评论链接里取评论 id（「#issuecomment-<id>」的数字部分），取不到
+// 返回空串。S0 重整评论的「取代上一条摘要声明」与拆分重跑注入都要写评论 id。
+function commentIdOfUrl(text: string): string {
+  const m = /#issuecomment-(\d+)/.exec(text);
+  return m === null ? "" : m[1];
+}
+// v0.4（P2-1/P2-2）：gh issue comment 成功时 stdout 是所发评论的链接，取出来供需要评论
+// 指针的场景；取不到返回空串。
+function commentUrlOfOutput(stdout: string): string {
+  const m = /https:\/\/github\.com\/\S*#issuecomment-\d+/.exec(stdout);
+  return m === null ? "" : m[0];
+}
+
 // v0.3（P0-1）：把 unfixableNotes 按 UNFIXABLE_PREFIX 分成「真缺的必要要素」与「不影响
 // 开工的备注」——blocked 文案据此表述：备注不得写成「信息真缺」（v0.3 P2-2）。
 function splitChecklistNotes(notes: string[]): { necessary: string[]; plain: string[] } {
@@ -521,8 +598,15 @@ function checklistPlainVerdict(body: string): string {
 }
 // v0.3（P0-1）：首行裁决 ↔ 尾块字段的一致性——不一致不得路由（两个信号都不单独采信）；
 // elementsComplete=true 而 missing 非空属尾块内部自相矛盾，同样视为不一致。
-function checklistConsistent(plain: string, complete: boolean, missing: string[]): boolean {
+// v0.4（P1-1）：三字段协议的互斥整体落进程序——checklistAsk 声明「elementsComplete=true
+// 当且仅当 missing 为空且没有以 UNFIXABLE_PREFIX 开头的 unfixableNotes」，v0.3 的对账只落了
+// 前一半（首行↔complete↔missing），「true + missing 空 + notes 含必要要素前缀」的自相矛盾
+// 尾块会被当通过放行、那一条还被写成非阻断备注。矛盾形态判不一致，走定向重问（改法见
+// checklistRetryAsk），仍不一致走停止路径；complete=false + 前缀 notes 是「真缺」形态，
+// 不是矛盾（路由进 blocked）。
+function checklistConsistent(plain: string, complete: boolean, missing: string[], notes: string[]): boolean {
   if (complete && missing.length > 0) return false;
+  if (complete && notes.some((n) => n.startsWith(UNFIXABLE_PREFIX))) return false;
   if (plain === "齐备") return complete && missing.length === 0;
   if (plain === "不齐备") return !complete;
   return false;
@@ -530,13 +614,14 @@ function checklistConsistent(plain: string, complete: boolean, missing: string[]
 // v0.3（P0-1）：S1 三支路由，仅由已对账一致的 elementsComplete + missing 决定：
 // 齐备且无可打回缺失 → 通过（unfixableNotes 只作备注留痕，不拦）；有可补缺失 → 打回循环；
 // 不齐备且无可打回缺失（缺失全是补不了的必要要素，或核对列不出缺失）→ 真缺，blocked。
+// notes 前缀的互斥对账在 checklistConsistent（v0.4 P1-1）——带矛盾形态的尾块到不了这里。
 function routeChecklistVerdict(complete: boolean, missing: string[]): "pass" | "revise" | "blocked" {
   if (complete && missing.length === 0) return "pass";
   if (missing.length > 0) return "revise";
   return "blocked";
 }
 
-// 四层降级链（discussion #126 §5）：正则解析 → 原 agent 重问一次 → Flash 提取兜底 → 停。
+// 四层降级链（essay-common #18 §5）：正则解析 → 原 agent 重问一次 → Flash 提取兜底 → 停。
 // 任何一层都不产生新判断：第 3 层只提取不重判，逐字段要原文引用，对「通过」向
 // 结果（bool 为 true、非负整数）做程序对账（引用必须是原文子串），并标记 extracted。
 async function obtainFields(
@@ -763,11 +848,17 @@ async function fetchIssue(): Promise<IssueData | null> {
   if (r.exitCode !== 0) return null;
   return parseIssueView(r.stdout);
 }
-async function postComment(titleLine: string, bodyText: string, modelId: string, tailJson: string | null): Promise<boolean> {
+// v0.4（P2-1/P2-2）：postComment 的指针版——返回所发评论的链接（gh issue comment 成功时
+// stdout 是评论链接；指纹查重命中时返回已发评论的链接），失败返回空串。供需要评论指针的
+// 场景：S0 重整评论的「取代上一条摘要声明」、拆分通报引用方案评论。postComment 保留布尔
+// 接口，既有调用点不变。
+async function postCommentCapture(titleLine: string, bodyText: string, modelId: string, tailJson: string | null): Promise<string> {
   // v0.3（P2-1）：发布前剥掉 subagent 原样输出、留在正文里的 verdict 尾块——每条评论只
   // 保留本函数在末尾追加的权威尾块，杜绝「一评两尾块」（机器解析取最后一块虽无功能错，
   // 但人读混乱、协议污染）。
-  const clean = stripVerdictBlocks(bodyText);
+  // v0.4（P2-4）：再剥掉正文末尾 subagent 自写的 AI-Agent 署名行——程序追加的权威 footer
+  // 保持唯一（连续两轮实跑每条评论双署名双模型名）。
+  const clean = stripTrailingAgentFooter(stripVerdictBlocks(bodyText));
   const lines: string[] = [
     titleLine,
     "",
@@ -788,22 +879,30 @@ async function postComment(titleLine: string, bodyText: string, modelId: string,
   const send = (label: string) => runGh(label, ["issue", "comment", issueRef, "-R", repo, "--body", text]);
   let r = await send("发布 issue 评论");
   for (let attempt = 2; attempt <= COMMENT_RETRY_CAP; attempt++) {
-    if (r.exitCode === 0) return true;
+    if (r.exitCode === 0) return commentUrlOfOutput(r.stdout);
     if (!isTransientFailure(r)) break; // 非瞬时错误不重试，交既有停点路径
     await runSleep(RETRY_BACKOFF_SECONDS[attempt - 2]);
     const seen = await fetchIssue();
-    if (seen !== null && seen.comments.some((c) => c.body.includes(fingerprintMark))) {
+    const hit = seen !== null ? seen.comments.find((c) => c.body.includes(fingerprintMark)) : undefined;
+    if (hit !== undefined) {
       log(`评论已带同一内容指纹（${fp}）发出，视为发布成功，不再重发`);
-      return true;
+      return hit.url;
     }
     log(`评论发布失败且属瞬时错误（退出码 ${r.exitCode}${r.rejected ? "，world.run 被拒" : ""}），查重后重试（第 ${attempt - 1}/${COMMENT_RETRY_CAP - 1} 次重试）`);
     r = await send(`发布 issue 评论（第 ${attempt - 1} 次重试）`);
   }
   if (r.exitCode !== 0) {
     log(`评论发布失败（gh 退出码 ${r.exitCode}${r.rejected ? "，world.run 被拒" : ""}）：${r.stderr.slice(-500)}`);
-    return false;
+    return "";
   }
-  return true;
+  // 退出码 0 但 stdout 里取不到评论链接（极少见）：按指纹取回一次，取到用取回的链接
+  const seenOnce = await fetchIssue();
+  const hitOnce = seenOnce !== null ? seenOnce.comments.find((c) => c.body.includes(fingerprintMark)) : undefined;
+  if (hitOnce !== undefined) return hitOnce.url;
+  return "";
+}
+async function postComment(titleLine: string, bodyText: string, modelId: string, tailJson: string | null): Promise<boolean> {
+  return (await postCommentCapture(titleLine, bodyText, modelId, tailJson)) !== "";
 }
 async function moveStatus(fromStatus: string, toStatus: string): Promise<boolean> {
   const argv: string[] = ["issue", "edit", issueRef, "-R", repo, "--add-label", `status:${toStatus}`];
@@ -850,7 +949,7 @@ async function precheck(expected: string): Promise<IssueData | string> {
   return d;
 }
 
-// ────────────────────────── 路由表（程序硬编码，discussion #126 §3） ──────────────────────────
+// ────────────────────────── 路由表（程序硬编码，essay-common #18 §3） ──────────────────────────
 function statusOfStep(s: Step): string {
   switch (s) {
     case "S0":
@@ -999,7 +1098,7 @@ const MARKER_EXTRACT_SYSTEM = [
   "禁止执行任何命令，禁止改任何文件。找不到指定片段时，只回答：未找到",
 ].join("");
 
-// 持久 subagent：仅两处刻意保留上下文（discussion #126 §6）
+// 持久 subagent：仅两处刻意保留上下文（essay-common #18 §6）
 // - P1：S3 编制 = S5 修订同人（修订要记得当初取舍）
 // - V1：评审环前两轮同一评审员（评级标尺一致）；第 3 轮起换全新评审员
 const persistentPlanner = agent("方案编制者", { system: PLANNER_SYSTEM, model: MREF.plan });
@@ -1035,10 +1134,33 @@ function intentCheckAsk(originalBody: string, summaryBody: string): string {
     summaryBody,
     "",
     "判定标准：摘要里每一句意图表述都能在原文找到依据；原文里影响下游开工的关键信息没有被丢掉。",
-    "回答第一行必须是裁决行：意图一致（成立）或 意图有出入（不成立，P0——意图不清不开工，按协作规范 §5 动作语义挡下游）。",
+    // v0.4（P2-1）：裁决行措辞与程序实际路由一致——判「有出入」时程序打回重整一次再复核
+    //（复核仍不一致才把指针交 S1 按提报原文改正），不是「不开工挡下游」；v0.3 模板里写了
+    // 程序并不执行的断言，#120 实跑核对员照模板写「P0/挡下游」，流程却照走，口径打架。
+    "回答第一行必须是裁决行：意图一致（成立）或 意图有出入（不成立——将打回重整一次并复核，复核仍有出入则交下一环节按提报原文改正）。",
     "回答结构：裁决行之后先给比对说明（哪里一致、哪里有出入），最末尾原样输出尾块：",
     "<!--verdict",
     '{"consistent": <true|false>}',
+    "-->",
+  ].join("\n");
+}
+// v0.4（P2-1）：S0 核对判不一致后的定向重整（只一次）——由同一个整理员带着核对评论正文
+// 重整摘要；复核由全新核对员做（复用 intentCheckAsk）。只重整，不重新核对；重整后的摘要
+// 由程序写明取代上一条摘要评论。
+function intentReviseAsk(originalBody: string, checkCommentBody: string): string {
+  return [
+    "你上一条整理的意图摘要被独立核对员判定与提报原文有出入。请带着下面的核对意见重整摘要。",
+    "",
+    "【提报原文】",
+    originalBody,
+    "",
+    "【核对意见（全文）】",
+    checkCommentBody,
+    "",
+    "重整要求：仍然只整理、不补写、不替提报人发明需求；核对意见指认的每一处出入，以提报原文为准改写摘要；重整后的摘要里每一句意图表述都要能在提报原文找到依据，原文里影响下游开工的关键信息不丢。",
+    "输出格式与上次相同：先给重整后的摘要正文（Markdown），最末尾原样输出尾块：",
+    "<!--verdict",
+    '{"intentClear": <true|false>, "gaps": ["<缺失项>", "..."]}',
     "-->",
   ].join("\n");
 }
@@ -1112,12 +1234,16 @@ function checklistAsk(newBody: string, issueType: string): string {
 }
 // v0.3（P0-1）：首行裁决与尾块不一致时的定向重问（与 gateRetryAsk 同型）——只改一致
 // 性问题，不重新核对、不改变结论；仍不一致则由 acceptChecklist 返回 null 走停止路径。
+// v0.4（P1-1）：补矛盾形态（elementsComplete=true 而 notes 含「必要要素：」前缀）的改法：
+// 该条确属补不了的必要要素 → elementsComplete 就该是 false，首行裁决相应改写；不属于
+// 必要要素 → 去掉前缀、当普通待补备注。
 function checklistRetryAsk(problem: string): string {
   return [
     "你上一条要素核对回答未通过程序一致性校验：",
     problem,
     "",
-    "请只修正首行裁决与尾块的一致性：不要重新核对、不改变你已核实的结论，按核对的真实结论把首行裁决行与尾块改成一致——首行「要素齐备（成立）」当且仅当 elementsComplete=true 且 missing 为空；首行「要素不齐备（不成立，P0…）」当且仅当 elementsComplete=false。重新完整输出一次（裁决行 + 核对说明 + 尾块三字段）。",
+    "请只修正首行裁决与尾块的一致性：不要重新核对、不改变你已核实的结论，按核对的真实结论把首行裁决行与尾块改成一致——首行「要素齐备（成立）」当且仅当 elementsComplete=true 且 missing 为空、且 unfixableNotes 里没有以「必要要素：」开头的条目；首行「要素不齐备（不成立，P0…）」当且仅当 elementsComplete=false。",
+    "若矛盾出在「必要要素：」前缀上，按真实结论二选一改法：该条确属补不了的必要要素——elementsComplete 就该是 false，首行裁决相应改写为「要素不齐备（不成立，P0…）」；该条不属于必要要素、不影响开工——去掉「必要要素：」前缀，作为普通待补备注保留在 unfixableNotes 里。重新完整输出一次（裁决行 + 核对说明 + 尾块三字段）。",
   ].join("\n");
 }
 function reproAsk(workDir: string, usedCheckout: boolean): string {
@@ -1135,9 +1261,14 @@ function reproAsk(workDir: string, usedCheckout: boolean): string {
     "-->",
   ].join("\n");
 }
-function planAsk(): string {
+// v0.4（P2-2）：rerunRef 非空表示重编——issue 上已有拆分型【情况说明】与它对应的方案评论
+//（splitRerunRef 检出），planAsk 不再写「首次编制」，改为注入方案评论指针与拍板记录优先级：
+// 拍板后重跑时编制在旧方案与拍板记录的基础上进行，不要从零重写（v0.3 拍板后重跑全量重编，
+// #121 一次 497 万 token 大概率白花）。
+function planAsk(rerunRef: string): string {
   return [
-    `为 ${repo}#${issueRef} 编制施工方案（首次编制）。`,
+    `为 ${repo}#${issueRef} 编制施工方案${rerunRef === "" ? "（首次编制）。" : "（重编：issue 上已有一版方案，见下）。"}`,
+    ...(rerunRef === "" ? [] : ["", rerunRef]),
     "",
     `1. 读现行规则，摘出与本方案相关的条目作为「流程依据」：${rulesReadHint()}`,
     `2. 通读 issue：gh issue view ${issueRef} -R ${repo} --json title,body,labels,comments；引用到的 issue/PR/Discussion 现状用只读命令核实。`,
@@ -1145,7 +1276,7 @@ function planAsk(): string {
     "4. 方案按要素写全：验收口径、流程依据、现状（断言→证据表）、成因与修复层、选项与取舍（含未采纳理由）、变更与检查位置、执行方式、判定与输出、安全前提、依赖与顺序、范围外事项及去处、完成标准（逐条可勾选＋验证方式）、实施划分、待维护者决定事项。不适用的节写「不适用」并说明原因。",
     "5. 判断工作量：一个 PR 能否做完？做不完就如实置 splitNeeded=true 并给出拆分建议，不要硬塞进一个方案。",
     "6. 方案只写到「怎么做、做到什么程度」，不展开实施。",
-    "输出格式（顺序固定）：单独一行输出 " +
+    "输出格式（顺序固定）：不要在正文第一行再写评论标题或标签行（标题由程序加）；单独一行输出 " +
       PLAN_BEGIN +
       "，紧接方案全文（Markdown，将作为 issue 评论原文发出），再单独一行输出 " +
       PLAN_END +
@@ -1154,6 +1285,23 @@ function planAsk(): string {
     '{"done": <true|false>, "splitNeeded": <true|false>}',
     "-->",
   ].join("\n");
+}
+// v0.4（P2-2）：重编注入的检出——issue 上有拆分型【情况说明】（标题前缀固定）且它之前
+// 存在方案评论（「对应的方案评论」＝拆分通报里引用的上一条【方案编制】施工方案评论）时，
+// 返回注入文本（含方案评论链接与 id）；否则返回空串（首次编制，不注入）。
+function splitRerunRef(comments: IssueCommentData[]): string {
+  let noticeIdx = -1;
+  for (let i = 0; i < comments.length; i++) {
+    if (comments[i].body.startsWith("【情况说明】issue-to-ready：方案检出需拆分")) noticeIdx = i;
+  }
+  if (noticeIdx < 0) return "";
+  let planUrl = "";
+  for (let i = 0; i < noticeIdx; i++) {
+    if (comments[i].body.startsWith("【方案编制】施工方案")) planUrl = comments[i].url;
+  }
+  const planId = commentIdOfUrl(planUrl);
+  if (planId === "") return "";
+  return `（重跑注入）issue 上已有一版方案：${planUrl}（评论 id ${planId}），以及它之后维护者的拍板记录（如已拍板）。请先通读该方案与拍板记录，在它们的基础上编制：拍板记录优先于旧方案，不要从零重写。`;
 }
 function reviseAsk(reviewText: string): string {
   return [
@@ -1260,20 +1408,12 @@ async function ensureOriginalFold(composer: Agent, text: string, originalBody: s
   return null;
 }
 
-// P1-2：行数标尺只数编制员新写的结构化正文（structured = 程序剥掉提报人原文折叠块后的
-// 部分，折叠块校验已通过才走到这里）。偏离只产非阻断备注：写日志、随【方案编制】评论
-// 说明；不再触发整篇重写（v0.1 的 softHintAsk 全量重写已删——那一步约 30 分钟且不可能
-// 改变「超标」事实）。日志带「折叠块检出与否」，便于事后定位行数构成。
-function lineRulerNote(structured: string, issueType: string): string {
-  const range = softRange(issueType);
-  if (range === null) return "";
-  const n = countSoftLines(structured);
-  if (n >= range[0] && n <= range[1]) {
-    log(`S1 行数标尺：剥离折叠块后 ${n} 行，在标尺 [${range[0]}, ${range[1]}] 内（折叠块已检出并剥离）`);
-    return "";
-  }
-  log(`S1 行数标尺（非阻断备注）：剥离折叠块后 ${n} 行，偏离标尺 [${range[0]}, ${range[1]}]（折叠块已检出并剥离；不触发重写）`);
-  return `程序备注（非阻断，不触发重写）：新正文剥离提报人原文折叠块后为 ${n} 行非空行，偏离协作规范 §4.2 的量级标尺 [${range[0]}, ${range[1]}]（标尺计非空行、含小节标题，故较规范原文的量级放宽）；若确有必要偏离，理由以编制员的改动说明为准。`;
+// v0.4（P2-5）：行数只记日志、不评价——structured = 程序剥掉提报人原文折叠块后的部分
+//（折叠块校验已通过才走到这里）。v0.2 的「偏离标尺」判断与随评论发出的程序备注已删
+//（原 lineRulerNote / softRange），理由见 countSoftLines 处注释：标尺对证据型 bug / task
+// 没有区分力，备注永不触发动作、连续两轮实跑全部超尺已无信息量。
+function logS1LineCount(structured: string, issueType: string): void {
+  log(`S1 行数（仅记录，不评价）：type:${issueType} 新正文剥离提报人原文折叠块后 ${countSoftLines(structured)} 行非空行`);
 }
 
 // ────────────────────────── gate 结果的程序校验 ──────────────────────────
@@ -1338,7 +1478,7 @@ async function acceptGate(
       (v === "pass" && plain === "可施工") ||
       (v === "backTo" && plain === "补环节") ||
       (v === "invalid" && plain === "不成立");
-    // P1-4：凡带 ✅ 项的裁决都做引用校验——backTo 同样可能由假 ✅ 驱动（#126 §4 护栏不限于 pass）
+    // P1-4：凡带 ✅ 项的裁决都做引用校验——backTo 同样可能由假 ✅ 驱动（#18 §4 护栏不限于 pass）
     const badRefs = checkGateRefs(got.body, issue.body, issue.comments);
     if (enumOk && consistent && badRefs.length === 0) {
       return { kind: v as GateAccepted["kind"], target: bt, body: got.body, json: got.json };
@@ -1356,9 +1496,10 @@ async function acceptGate(
 }
 
 // v0.3（P0-1）：S1 要素核对结果的程序校验——镜像 acceptGate：先经 obtainFields 拿三字段
-// 尾块（内部已含四层降级链），再对「首行裁决 ↔ elementsComplete（及 missing 为空）」做
-// 一致性校验；不一致定向重问一次，仍不一致返回 null（由调用方停止上报），不得只凭首行
-// 或尾块单一信号路由——这正是 v0.2 误判 blocked 事故本可拦住的最后一道闸。
+// 尾块（内部已含四层降级链），再对「首行裁决 ↔ elementsComplete（及 missing 为空、notes
+// 无必要要素前缀，v0.4 P1-1）」做一致性校验；不一致（含三字段互斥的自相矛盾形态）定向
+// 重问一次，仍不一致返回 null（由调用方停止上报），不得只凭首行或尾块单一信号路由——
+// 这正是 v0.2 误判 blocked 事故本可拦住的最后一道闸。
 async function acceptChecklist(
   holder: Agent,
   firstRaw: string,
@@ -1382,14 +1523,16 @@ async function acceptChecklist(
     const missing = readStringArray(got.fields["missing"]);
     const notes = readStringArray(got.fields["unfixableNotes"]);
     const plain = checklistPlainVerdict(got.body);
-    if (checklistConsistent(plain, complete, missing)) {
+    if (checklistConsistent(plain, complete, missing, notes)) {
       return { complete, missing, unfixableNotes: notes, body: got.body, json: got.json };
     }
     if (attempt === 0) {
       const problem =
         plain === ""
           ? "没有读到首行裁决行（回答第一行必须是「要素齐备（成立）」或「要素不齐备（不成立，P0…）」）。"
-          : `首行裁决（${plain}）与尾块对不上：elementsComplete=${complete}，missing ${missing.length === 0 ? "为空" : `${missing.length} 条`}——「齐备」当且仅当 elementsComplete=true 且 missing 为空。`;
+          : complete && notes.some((n) => n.startsWith(UNFIXABLE_PREFIX))
+            ? `尾块自相矛盾：elementsComplete=true 但 unfixableNotes 里有以「${UNFIXABLE_PREFIX}」开头的条目——elementsComplete=true 当且仅当 missing 为空且没有这类条目。`
+            : `首行裁决（${plain}）与尾块对不上：elementsComplete=${complete}，missing ${missing.length === 0 ? "为空" : `${missing.length} 条`}——「齐备」当且仅当 elementsComplete=true 且 missing 为空、且没有以「必要要素：」开头的 unfixableNotes。`;
       raw = await holder.ask<string>(checklistRetryAsk(problem));
     }
   }
@@ -1663,7 +1806,9 @@ if (entryStatus !== "new") {
     resumeParts.push("- （S0 独立核对判定意图摘要与提报原文不一致，明细见 issue 上【方案审核】意图一致性核对评论，请重点复核）");
   }
   if (resumeParts.length > 0) {
-    s1GapsText = `（从 status:${entryStatus} 续跑：以下回填 issue 上已有的 S0 结论）\n${resumeParts.join("\n")}`;
+    // v0.4（N7①）：回填的 gaps 来自早先轮次的评论，口径可能偏宽（v0.3 起口径已收紧）——
+    // 只加一句提示，让编制员按现行口径自行判断，不做语义过滤。
+    s1GapsText = `（从 status:${entryStatus} 续跑：以下回填 issue 上已有的 S0 结论。以下是早先轮次的 S0 结论，按现行口径自行判断是否仍属缺口）\n${resumeParts.join("\n")}`;
     log(`P2-2 续跑回填：S0 gaps ${resumeGaps === null ? 0 : resumeGaps.length} 条${resumeInconsistent ? "，另附意图核对不一致指针" : ""}`);
   } else {
     log(`从 status:${entryStatus} 续跑，但 issue 上没有可解析的 S0 结论尾块，S1 不回填 gaps`);
@@ -1718,7 +1863,10 @@ while (queue.length > 0) {
     if (got1 === null) {
       return await stopWithNotice("【情况说明】issue-to-ready 停止：S0 意图整理的 verdict 无法解析", ["四层降级链（解析→重问→提取→对账）走完仍拿不到 {intentClear, gaps}"], MODELS.flash);
     }
-    if (!(await postComment("【方案编制】意图整理（S0）", got1.body, MODELS.flash, got1.json))) {
+    // v0.4（P2-1）：摘要评论用指针版发布——核对判不一致时，重整评论要由程序写明它取代
+    // 上一条摘要评论（写评论链接与 id），让读到旧摘要的人知道以哪条为准（不改旧评论）。
+    const summaryUrl = await postCommentCapture("【方案编制】意图整理（S0）", got1.body, MODELS.flash, got1.json);
+    if (summaryUrl === "") {
       return await stopWithNotice("【情况说明】issue-to-ready 停止：S0 意图整理评论发布失败", ["gh issue comment 退出码非 0"], MODELS.flash);
     }
     // A0 独立核对（全新上下文，防自证）
@@ -1726,17 +1874,58 @@ while (queue.length > 0) {
     const a0 = agent(`意图核对员-${intentCheckSeq}`, { system: INTENT_CHECK_SYSTEM, model: MREF.flash });
     const a0Raw = await a0.ask<string>(intentCheckAsk(pc.body, got1.body));
     extractSeq += 1;
-    const got2 = await obtainFields(a0, a0Raw, [{ key: "consistent", kind: "bool" }], `意图核对-verdict提取-${intentCheckSeq}`);
+    let got2 = await obtainFields(a0, a0Raw, [{ key: "consistent", kind: "bool" }], `意图核对-verdict提取-${intentCheckSeq}`);
     if (got2 === null) {
       return await stopWithNotice("【情况说明】issue-to-ready 停止：S0 意图核对的 verdict 无法解析", ["四层降级链走完仍拿不到 {consistent}"], MODELS.flash);
     }
+    let inconsistent = fieldBoolOr(got2.fields, "consistent", true) === false;
     if (!(await postComment("【方案审核】意图一致性核对（S0）", got2.body, MODELS.flash, got2.json))) {
       return await stopWithNotice("【情况说明】issue-to-ready 停止：S0 意图核对评论发布失败", ["gh issue comment 退出码非 0"], MODELS.flash);
     }
-    // S1 拿 S0 的 gaps（点对点最小载荷；核对不一致时附指针，细节 S1 自己从 issue 读）
-    const gapsList = readStringArray(got1.fields["gaps"]).map((g) => `- ${g}`);
-    if (fieldBoolOr(got2.fields, "consistent", true) === false) {
-      gapsList.push("- （S0 独立核对判定意图摘要与提报原文不一致，明细见 issue 上【方案审核】意图一致性核对评论，请重点复核）");
+    // v0.4（P2-1）：核对判不一致 → 打回重整一次（同一整理员带核对评论正文重整），再由
+    // 全新核对员复核。只重整一次；复核仍不一致时保持既有行为（指针交 S1），并在复核评论
+    // 末尾由程序追加备注——消掉 v0.3 的口径冲突与滞留的有误摘要（#120）。
+    let reorganized = false;
+    let revisedGaps: string[] | null = null;
+    if (inconsistent) {
+      const a1rRaw = await a1.ask<string>(intentReviseAsk(pc.body, got2.body));
+      extractSeq += 1;
+      const got1r = await obtainFields(a1, a1rRaw, [
+        { key: "intentClear", kind: "bool" },
+        { key: "gaps", kind: "strlist" },
+      ], `意图整理-verdict提取-${intentSeq}-重整`);
+      if (got1r === null) {
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：S0 意图重整的 verdict 无法解析", ["四层降级链走完仍拿不到 {intentClear, gaps}"], MODELS.flash);
+      }
+      const supersedeId = commentIdOfUrl(summaryUrl);
+      const supersede = `程序备注：本条为重整后的意图摘要，取代上一条【方案编制】意图整理（S0）评论（${summaryUrl}${supersedeId === "" ? "" : `，评论 id ${supersedeId}`}）——读到旧摘要处请以本条为准；重整依据见其上一条【方案审核】意图一致性核对（S0）评论。`;
+      if (!(await postCommentCapture("【方案编制】意图整理（S0·重整）", [supersede, "", got1r.body].join("\n"), MODELS.flash, got1r.json))) {
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：S0 意图重整评论发布失败", ["gh issue comment 退出码非 0"], MODELS.flash);
+      }
+      reorganized = true;
+      revisedGaps = readStringArray(got1r.fields["gaps"]);
+      // 复核（全新核对员，防自证）
+      intentCheckSeq += 1;
+      const a0r = agent(`意图核对员-${intentCheckSeq}`, { system: INTENT_CHECK_SYSTEM, model: MREF.flash });
+      const a0rRaw = await a0r.ask<string>(intentCheckAsk(pc.body, got1r.body));
+      extractSeq += 1;
+      got2 = await obtainFields(a0r, a0rRaw, [{ key: "consistent", kind: "bool" }], `意图核对-verdict提取-${intentCheckSeq}-复核`);
+      if (got2 === null) {
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：S0 意图复核的 verdict 无法解析", ["四层降级链走完仍拿不到 {consistent}"], MODELS.flash);
+      }
+      inconsistent = fieldBoolOr(got2.fields, "consistent", true) === false;
+      const checkNote = inconsistent
+        ? "程序备注：本次复核仍判定意图摘要与提报原文不一致（只重整一次，不再打回）；该出入将交 S1 按提报原文改正，issue 上的意图摘要以【方案编制】意图整理（S0·重整）评论为准。"
+        : "";
+      if (!(await postComment("【方案审核】意图一致性核对（S0·复核）", checkNote === "" ? got2.body : [got2.body, "", checkNote].join("\n"), MODELS.flash, got2.json))) {
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：S0 意图复核评论发布失败", ["gh issue comment 退出码非 0"], MODELS.flash);
+      }
+    }
+    // S1 拿 S0 的 gaps（点对点最小载荷；核对不一致时附指针，细节 S1 自己从 issue 读）。
+    // v0.4（P2-1）：gaps 取最新一版摘要（重整过则取重整版）。
+    const gapsList = (reorganized && revisedGaps !== null ? revisedGaps : readStringArray(got1.fields["gaps"])).map((g) => `- ${g}`);
+    if (inconsistent) {
+      gapsList.push("- （S0 独立核对判定意图摘要与提报原文不一致，明细见 issue 上最新一条【方案审核】意图一致性核对评论，请按提报原文改正，不要沿用被指认有误的整理摘要）");
     }
     s1GapsText = gapsList.join("\n");
     if (!(await moveToHead())) {
@@ -1752,7 +1941,7 @@ while (queue.length > 0) {
     const pc = await precheck(currentLabel);
     if (typeof pc === "string") return stopExternal(pc);
     // ── C1 产出 ⇄ 打回修订（v0.2 重构）──
-    // 产出规则：初版每次换全新编制员；打回修订共用当前编制员上下文（discussion #126 §6）。
+    // 产出规则：初版每次换全新编制员；打回修订共用当前编制员上下文（essay-common #18 §6）。
     // 不变量（P1-3）：折叠块校验不过（原文未保留）的正文一律不写 issue——写上会丢提报人
     // 原文；行数标尺只对折叠块校验通过的正文计数，且只作非阻断备注（P1-2），不触发重写。
     let composer: Agent | null = null;
@@ -1856,9 +2045,9 @@ while (queue.length > 0) {
           s1ModelId,
         );
       }
-      // 行数标尺（P1-2/P1-3）：程序剥折叠块后计数，偏离只作非阻断备注随评论说明
-      const lineNote = lineRulerNote(structuredText, issueType);
-      const commentBody = ((outside === "" ? "（编制员未附改动说明）" : outside) + (lineNote === "" ? "" : `\n\n${lineNote}`)).trim();
+      // 行数只记日志（v0.4 P2-5）：程序剥折叠块后计数，不评价、不进评论
+      logS1LineCount(structuredText, issueType);
+      const commentBody = (outside === "" ? "（编制员未附改动说明）" : outside).trim();
       const c1Title = wasRevise ? "【方案编制】正文修订（S1 打回后）" : "【方案编制】正文结构化重写（S1）";
       if (!(await postComment(c1Title, commentBody, s1ModelId, c1Json))) {
         return await stopWithNotice("【情况说明】issue-to-ready 停止：S1 正文说明评论发布失败", ["gh issue comment 退出码非 0（非瞬时错误不重试；瞬时错误重试前已做指纹查重）"], s1ModelId);
@@ -1877,7 +2066,7 @@ while (queue.length > 0) {
       if (gotC2 === null) {
         return await stopWithNotice(
           "【情况说明】issue-to-ready 停止：S1 要素核对的 verdict 无法解析或首行与尾块不一致",
-          ["三字段尾块（elementsComplete / missing / unfixableNotes）经四层降级链仍拿不到，或首行裁决与尾块经定向重问仍不一致——两个信号都不单独采信"],
+          ["三字段尾块（elementsComplete / missing / unfixableNotes）经四层降级链仍拿不到，或首行裁决与尾块（含 elementsComplete=true 而 notes 含「必要要素：」前缀的自相矛盾形态，v0.4 P1-1）经定向重问仍不一致——两个信号都不单独采信"],
           MODELS.compose,
         );
       }
@@ -2104,7 +2293,10 @@ while (queue.length > 0) {
     if (typeof pc === "string") return stopExternal(pc);
     const guardBefore = await snapshotCheckout();
     planVersion += 1;
-    const raw = await persistentPlanner.ask<string>(planAsk());
+    // v0.4（P2-2）：重编注入——issue 上已有拆分型【情况说明】与其对应的方案评论时（拍板后
+    // 从 status:proposal 重跑），注入方案评论指针与拍板记录优先级，不再写「首次编制」；
+    // 队列没有 S3（如从 proposal-review 切入）时本函数不被调用，天然不注入。
+    const raw = await persistentPlanner.ask<string>(planAsk(splitRerunRef(pc.comments)));
     extractSeq += 1;
     const got = await obtainFields(persistentPlanner, raw, [
       { key: "done", kind: "bool" },
@@ -2123,27 +2315,51 @@ while (queue.length > 0) {
         MODELS.plan,
       );
     }
+    if (!done) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案编制未完成", ["编制者回报 done=false（未产出可用方案），明细见其回答上下文"], MODELS.plan);
+    }
+    extractSeq += 1;
+    // v0.4（P2-2）：方案全文提取提前到 splitNeeded 分支之前——拆分路径也要先发方案评论
+    //（verdict 尾块随方案留痕，v0.3 整份方案塞进【情况说明】、尾块不留 issue）。
+    const payload = await obtainMarked(persistentPlanner, raw, PLAN_BEGIN, PLAN_END, `方案全文提取-${planVersion}`);
+    if (payload === null) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案全文标记缺失", ["<!--plan-begin--> / <!--plan-end--> 标记缺失或不配对，四层降级链走完仍提取不到"], MODELS.plan);
+    }
     if (splitNeeded) {
-      // P1-3：一个 PR 做不完 → 打 status:blocked + 留【情况说明】建议拆分，不自动拆
-      //（AGENTS 工作流第 6 条、协作规范 §4.4：父 issue 打 blocked 等拍板；§4.1 blocked 语义含「等拍板」）
-      const notePosted = await postComment(
+      // P1-3：一个 PR 做不完 → 打 status:blocked + 建议拆分，不自动拆（AGENTS 工作流第 6 条、
+      // 协作规范 §4.4：父 issue 打 blocked 等拍板；§4.1 blocked 语义含「等拍板」）。
+      // v0.4（P2-2）：拆两段发——方案全文挂【方案编制】（§6 语义：等拍板、不得自当已定案，
+      // 含 verdict 尾块留痕）；随后只发一条简短【情况说明】通报，口径与 enterBlocked 对齐
+      //（当前停在 / 谁解除 / 回退点 / 重跑会怎样），重跑说明如实：S3 会重新编制，但程序会
+      // 注入本方案评论与其后的拍板记录。
+      const planUrl = await postCommentCapture(`【方案编制】施工方案 v${planVersion}（S3）`, stripLeadingLabelLine(payload.text), MODELS.plan, got.json);
+      if (planUrl === "") {
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案评论发布失败", ["gh issue comment 退出码非 0"], MODELS.plan);
+      }
+      const planId = commentIdOfUrl(planUrl);
+      const noticePosted = await postComment(
         "【情况说明】issue-to-ready：方案检出需拆分，建议拆分",
         [
-          got.body,
+          "编制者判断该 issue 一个 PR 做不完。本 workflow 不自动拆分；已按规范打 status:blocked（等拍板，协作规范 §4.4：父 issue 打 blocked，子 task 各自走完整状态机）。",
           "",
-          "编制者判断该 issue 一个 PR 做不完。本 workflow 不自动拆分；已按规范打 status:blocked（等拍板）。维护者拍板拆分方式（子 task / 正式 issue）并落实拆分后，本 issue 解除 blocked。",
-          "回退点：本条【情况说明】（拆分拍板后按它推进）。",
+          `方案全文见上一条【方案编制】施工方案 v${planVersion}（S3）评论：${planUrl}${planId === "" ? "" : `（评论 id ${planId}）`}。`,
+          "",
+          "当前停在：status:blocked（本次运行止于该状态）。",
+          `解除方式：由维护者拍板拆分方式（子 task / 正式 issue）并落实拆分；拍板后把标签改回 status:${currentLabel}。`,
+          "回退点：本条【情况说明】与其上一条方案评论（拆分拍板后按它们推进）。",
+          `续跑方式：改回 status:${currentLabel} 后重跑本 workflow——S3 会重新编制方案（不是直接复用旧方案进入评审），但程序会把 issue 上已有的方案评论与其后的拍板记录注入编制指令：在它们的基础上编制，拍板记录优先于旧方案。`,
+          "本条为情况说明，不请求动作；blocked 仅用于工作单元卡死（协作规范 §4.1），解除是外部事件。",
         ].join("\n"),
         MODELS.plan,
         null,
       );
-      if (!notePosted) log("拆分建议评论发布失败");
+      if (!noticePosted) log("拆分通报评论发布失败");
       const moved = await moveStatus(currentLabel, "blocked");
       if (!moved) log(`打 status:blocked 失败（当前 status:${currentLabel}），请人工处理`);
       else log(`${repo}#${issueRef}：status:${currentLabel} → status:blocked（拆分等拍板）`);
       report({ event: "blocked", issue: issueNum, repo, reason: "S3 检出一个 PR 做不完，建议拆分" });
       return {
-        conclusion: `${repo}#${issueRef} 的方案编制检出「一个 PR 做不完」：已发【情况说明】建议拆分并打 status:blocked（不自动拆，等维护者拍板）。`,
+        conclusion: `${repo}#${issueRef} 的方案编制检出「一个 PR 做不完」：方案全文已挂【方案编制】评论发出（含 verdict 尾块），另发【情况说明】建议拆分并打 status:blocked（不自动拆，等维护者拍板）。`,
         issue: issueNum,
         repo,
         finalStatus: "blocked",
@@ -2153,15 +2369,9 @@ while (queue.length > 0) {
         notCovered: notCoveredLines(),
       };
     }
-    if (!done) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案编制未完成", ["编制者回报 done=false（未产出可用方案），明细见其回答上下文"], MODELS.plan);
-    }
-    extractSeq += 1;
-    const payload = await obtainMarked(persistentPlanner, raw, PLAN_BEGIN, PLAN_END, `方案全文提取-${planVersion}`);
-    if (payload === null) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案全文标记缺失", ["<!--plan-begin--> / <!--plan-end--> 标记缺失或不配对，四层降级链走完仍提取不到"], MODELS.plan);
-    }
-    if (!(await postComment(`【方案编制】施工方案 v${planVersion}（S3）`, payload.text, MODELS.plan, got.json))) {
+    // v0.4（P2-2）：发布点剥掉正文首行的重复标签行（#121 实跑：方案正文首行自带第二个
+    // 标签样式的标题行）——一条评论只留一个首行标签。
+    if (!(await postComment(`【方案编制】施工方案 v${planVersion}（S3）`, stripLeadingLabelLine(payload.text), MODELS.plan, got.json))) {
       return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案评论发布失败", ["gh issue comment 退出码非 0"], MODELS.plan);
     }
     if (!(await moveToHead())) {
@@ -2252,7 +2462,10 @@ while (queue.length > 0) {
       return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 修订稿标记缺失", ["<!--plan-begin--> / <!--plan-end--> 标记缺失或不配对，四层降级链走完仍提取不到"], MODELS.plan);
     }
     const roundRef = reviewRound > 0 ? `（回应第 ${reviewRound} 轮评审）` : "（回应运行前的评审意见）";
-    if (!(await postComment(`【执行处置】方案修订 v${planVersion}${roundRef}`, payload.text, MODELS.plan, got.json))) {
+    // v0.4（P2-3）：修订稿的下一步是「回 S4 再审、不得自当已定案」，挂【方案编制】（与 S1
+    // 打回修订一致）；v0.3 硬编码的【执行处置】语义（声称做事必附验证证据）盖不住「待再审」。
+    // reviewAsk 对【方案编制】/【执行处置】的双匹配保留一个版本期，兼容旧评论。
+    if (!(await postComment(`【方案编制】方案修订 v${planVersion}${roundRef}`, stripLeadingLabelLine(payload.text), MODELS.plan, got.json))) {
       return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 修订评论发布失败", ["gh issue comment 退出码非 0"], MODELS.plan);
     }
     const guardAfter = await snapshotCheckout();

@@ -20,14 +20,14 @@ node zcode/workflow/issue-to-ready/selftest/gen.mjs
 
 # 3. 实跑（由主会话执行；workflow 工具只有主会话可用）：
 #    把 .scratch/selftest.snippet.ts 的全文作为 EvalWorkflowSnippet 的 code 参数。
-#    期望返回 { passed: 60, failed: 0, failures: [] }（数量随样例增长，以 failed === 0 为准）。
+#    期望 failed === 0（passed 数量随样例增长，不写死；failures 非空时逐条列出未过的断言）。
 ```
 
 `.scratch/` 已被 git 忽略，生成物不入库；脚本本体与样例（`gen.mjs` / `cases.ts`）入库。
 
 ## 覆盖哪些函数
 
-`gen.mjs` 里的 `NAMES` 名单（接口 / 常量 / 纯函数）。名单与样例的对应关系，10 组：
+`gen.mjs` 里的 `NAMES` 名单（接口 / 常量 / 纯函数）。名单与样例的对应关系，11 组（v0.4 起）：
 
 | 组 | 函数 | 样例要点 |
 | --- | --- | --- |
@@ -36,11 +36,12 @@ node zcode/workflow/issue-to-ready/selftest/gen.mjs
 | 3 | `extractMarked` | 正常配对取中间；begin/end 颠倒 → 空与原文；两个 begin 取第一对 |
 | 4 | `parseIssueView`、`statusOf`、`typeOf`、`OLD_LABELS` | state 大写归一小写；无 status 标签 → 空串；needs-info 旧标签检出 |
 | 5 | `hasTransferFields`、`buildQueue`、`statusOfStep` | 三字段缺一不可；(task, clarifying) / (bug, new) 队列；转办 task 中间状态切入为空 |
-| 6 | `verifyOriginalBlock`、`softRange`、`countSoftLines`、`lineRulerNote` | 折叠块在开头被剥、原文转写不通过；task 25 行 → 备注含 [1, 10]；界内 → 空串 |
+| 6 | `verifyOriginalBlock`、`countSoftLines` | 折叠块在开头被剥、原文转写不通过；只数非空行且剔隐藏注释；67 行（#120 实测量级）照实计数——v0.4 P2-5 起行数不评价，softRange / lineRulerNote 已删 |
 | 7 | `fnv1a`、`contentFingerprint` | 同 core 哈希一致；差一字符不同；16 位十六进制 |
 | 8 | `gatePlainVerdict`、`checkGateRefs` | 三种明文结论抽取；真实引用不进 bad、编造引用进 bad |
 | 9 | `readStringArray`、`fieldBoolOr`、`fieldIntOr`、`fieldStrOr` | null / 非数组 / 混类型 / 缺键的兜底值 |
 | 10 | `checklistPlainVerdict`、`checklistConsistent`、`routeChecklistVerdict`、`splitChecklistNotes`、`stripVerdictBlocks` | **事故样例**（v0.2 误判 blocked）：首行「要素齐备（成立）」+ `elementsComplete=true` + 只有 `unfixableNotes` → 一致且路由 pass，不得 blocked；首行与尾块不一致 → 重问；真缺 → blocked |
+| 11 | `checklistConsistent`、`stripTrailingAgentFooter`、`stripLeadingLabelLine`、`commentIdOfUrl`、`commentUrlOfOutput`、`splitRerunRef`、`intentReviseAsk` | **事故样例**（v0.4 P1-1 矛盾尾块）：`elementsComplete=true` 且 notes 含「必要要素：」前缀 → 必须判不一致；#121/#120 实跑的真实无前缀 notes 对照仍一致；真缺形态（false + 前缀）一致且走 blocked。另：末尾 AI-Agent 署名行（含 --- 与连续多行）剥离、正文中间提及不剥；方案正文首行重复标签行剥离；评论 id / 链接提取；重跑注入检出（拆分通报 + 对应方案评论在场才注入，方案评论在通报后不注入）；重整 ask 注入原文与核对意见 |
 
 ## 怎么加样例
 

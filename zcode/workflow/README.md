@@ -20,7 +20,8 @@
 
 1. **脚本缺陷与改法**：记在本仓库 PR 的逐条回应表和提交信息里（每条发现一行：编号 / 等级 / 处置 / 理由）。
 2. **长期有效的结论**（设计取舍、契约踩坑）：记在本 README 的「编写契约与踩坑（实测）」小节——下一版编写脚本前先读它，不要靠回忆重踩。
-3. **每轮实施记录、独立检查的分级发现、达标结论**：记在 wujiren/essay-product 的 [discussion #126](https://github.com/wujiren/essay-product/discussions/126)（实施→独立检查→修订的循环协议见帖内第 2 条评论）。
+3. **每轮实施记录、独立检查的分级发现、达标结论**：记在 wujiren/essay-common 的 [discussion #18](https://github.com/wujiren/essay-common/discussions/18)（实施→独立检查→修订的循环协议见帖内第 2 条评论）。
+   - 2026-12-10 起正本在 essay-common #18：由维护者将 essay-product #126 转移而来，评论 id 全部不变；essay-product 侧原条目已不存在（旧链接 404、不重定向），本仓引用已全部指向新位置。
 4. **版本脉络**：各脚本 README 的版本记录表逐版写「改了什么 / 为什么 / 对应 PR / 对应检查评论链接」，与本目录的记录互链。
 
 ## 编写契约与踩坑（实测）

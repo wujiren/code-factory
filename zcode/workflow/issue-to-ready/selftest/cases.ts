@@ -1,6 +1,7 @@
 // cases.ts —— 实跑前自测的样例与断言（由 gen.mjs 拼进 snippet 末尾；上方是被抽取的纯声明）。
-// 样例分 10 组，对应独立检查（discussion #126#discussioncomment-20278758）的「可测性清单」；
-// 标「事故样例」的直接取自 v0.1 / v0.2 两次实跑暴露的回归，实跑前先拦。
+// 样例分 11 组，对应独立检查（essay-common #18#discussioncomment-20278758）的「可测性清单」
+// 与第 1 轮独立检查第 3 次尝试（discussioncomment-20280720）的修订清单；
+// 标「事故样例」的直接取自 v0.1 / v0.2 / v0.3 实跑暴露的回归，实跑前先拦。
 
 // ────────────────────────── 断言器 ──────────────────────────
 const failures: string[] = [];
@@ -105,7 +106,8 @@ eq("queue/转办task从new起", buildQueue("new", false, true), ["S0", "S1"]);
 eq("statusOfStep/S1", statusOfStep("S1"), "clarifying");
 eq("statusOfStep/S4", statusOfStep("S4"), "proposal-review");
 
-// ────────────────────────── 第 6 组：verifyOriginalBlock / softRange / countSoftLines / lineRulerNote ──────────────────────────
+// ────────────────────────── 第 6 组：verifyOriginalBlock / countSoftLines ──────────────────────────
+// v0.4（P2-5）：行数标尺不再评价——softRange / lineRulerNote 已删，标尺样例改为纯计数。
 const original = "提报原文第一行\n第二行";
 const folded = '<details><summary>提报人原文（完整保留）</summary>\n' + original + '\n</details>\n\n## 做什么\n\n加一个开关\n\n<!-- hidden -->';
 const foldOk = verifyOriginalBlock(folded, original);
@@ -113,13 +115,10 @@ isTrue("fold/折叠块校验通过", foldOk.ok, foldOk.reason);
 eq("fold/structured剥掉折叠块", foldOk.structured, "## 做什么\n\n加一个开关\n\n<!-- hidden -->");
 eq("fold/缺折叠块不通过", verifyOriginalBlock("没有折叠块的正文", original).ok, false);
 eq("fold/原文被转写不通过", verifyOriginalBlock("<details><summary>s</summary>\n被改写的原文\n</details>", original).ok, false);
-eq("soft/task范围", softRange("task"), [1, 10]);
-eq("soft/未知类型无范围", softRange("xyz"), null);
 eq("softLines/只数非空行且剔隐藏注释", countSoftLines("a\n\nb\n<!-- c -->\n"), 2);
-const taskLong = Array.from({ length: 25 }, (_, i) => `第${i + 1}行`).join("\n");
-const note25 = lineRulerNote(taskLong, "task");
-isTrue("ruler/task 25行出备注且含区间", note25.includes("25 行非空行") && note25.includes("[1, 10]"), "备注应写明 25 行与 [1, 10]");
-eq("ruler/界内无备注", lineRulerNote("只有一行", "task"), "");
+// 实测样本量级（#120 剥离折叠块后 67 行）：只计数进日志，不评价、不进评论
+const bugLong = Array.from({ length: 67 }, (_, i) => `第${i + 1}行`).join("\n");
+eq("softLines/证据型bug 67行照实计数", countSoftLines(bugLong), 67);
 
 // ────────────────────────── 第 7 组：fnv1a / contentFingerprint ──────────────────────────
 eq("fp/同core两次哈希一致", contentFingerprint("core"), contentFingerprint("core"));
@@ -152,14 +151,15 @@ eq("fields9/fieldStrOr/缺键兜底", fieldStrOr({}, "x", "d"), "d");
 // ────────────────────────── 第 10 组：v0.3 核对三字段协议（P0-1 事故样例） ──────────────────────────
 // 事故（v0.2 缺陷 D）：第 2 次核对首行「要素齐备（成立）」、必要要素全 ✅，missing 里只有
 // 「待补·不可补」备注——v0.2 只看 missing 数组，把要素齐备的 issue 置成了 blocked。
+// v0.4（P1-1）：checklistConsistent 增加 notes 参数——三字段互斥整体对账。
 eq("route/首行抽取齐备", checklistPlainVerdict("要素齐备（成立）\n逐项核对说明……"), "齐备");
 eq("route/首行抽取不齐备", checklistPlainVerdict("要素不齐备（不成立，P0——缺必要要素即挡下游开工）"), "不齐备");
 eq("route/无首行返回空", checklistPlainVerdict("没有裁决行"), "");
-isTrue("route/事故样例：齐备+missing空一致性通过", checklistConsistent("齐备", true, []), "首行与尾块一致，应放行");
+isTrue("route/事故样例：齐备+missing空一致性通过", checklistConsistent("齐备", true, [], []), "首行与尾块一致，应放行");
 isTrue("route/事故样例：elementsComplete且只有notes不得blocked", routeChecklistVerdict(true, []) === "pass", "unfixableNotes 不参与路由，只留痕");
-eq("route/尾块自相矛盾判不一致", checklistConsistent("齐备", true, ["缺复现步骤"]), false);
-isTrue("route/不齐备一致性通过", checklistConsistent("不齐备", false, ["缺复现步骤"]), "不齐备+false 应一致");
-isTrue("route/读不到首行判不一致", checklistConsistent("", true, []) === false, "没有首行不得路由");
+eq("route/尾块自相矛盾判不一致", checklistConsistent("齐备", true, ["缺复现步骤"], []), false);
+isTrue("route/不齐备一致性通过", checklistConsistent("不齐备", false, ["缺复现步骤"], []), "不齐备+false 应一致");
+isTrue("route/读不到首行判不一致", checklistConsistent("", true, [], []) === false, "没有首行不得路由");
 eq("route/真缺走blocked", routeChecklistVerdict(false, []), "blocked");
 eq("route/有可补缺失走revise", routeChecklistVerdict(false, ["缺复现步骤"]), "revise");
 const notes10 = splitChecklistNotes(["必要要素：复现步骤——无法从现有材料补齐", "拍板出处回链——非转化件，不影响开工"]);
@@ -168,6 +168,67 @@ eq("notes/备注进plain", notes10.plain, ["拍板出处回链——非转化件
 eq("notes/空数组两个桶都空", splitChecklistNotes([]).necessary.length + splitChecklistNotes([]).plain.length, 0);
 eq("strip/剥掉中间尾块", stripVerdictBlocks('说明A <!--verdict {"done": false}--> 中段'), "说明A  中段");
 eq("strip/无尾块原样", stripVerdictBlocks("正文"), "正文");
+
+// ────────────────────────── 第 11 组：v0.4（P1-1 矛盾样例 / P2-1 重整与指针 / P2-2 拆分形态与重跑注入 / P2-4 双 footer） ──────────────────────────
+// P1-1 矛盾样例：elementsComplete=true 且 unfixableNotes 含「必要要素：」前缀——按
+// checklistAsk 的声明自相矛盾，必须判不一致（v0.3 只对账首行↔complete↔missing，该形态
+// 被当通过放行、那一条还被写成非阻断备注）。
+isTrue(
+  "v04/P1-1 矛盾：complete=true且notes含必要要素前缀判不一致",
+  checklistConsistent("齐备", true, [], ["必要要素：验收口径——编制员无法从现有材料补齐"]) === false,
+  "三字段互斥的矛盾形态不得放行",
+);
+// 非矛盾对照：v0.3 实跑（#121/#120）的真实 notes 不带前缀——仍判一致
+isTrue(
+  "v04/P1-1 对照：实跑的真实 notes（不带前缀）仍一致",
+  checklistConsistent("齐备", true, [], ["AC2 使用方行号——下游一次 grep 可得，不问人", "AC3 比对口径——同上"]),
+  "本轮 #121/#120 的真实 notes 形态，不得误伤",
+);
+// 真缺形态（complete=false + 前缀 notes）一致，路由进 blocked
+isTrue(
+  "v04/P1-1 真缺形态一致且走blocked",
+  checklistConsistent("不齐备", false, [], ["必要要素：复现步骤——无法补齐"]) && routeChecklistVerdict(false, []) === "blocked",
+  "complete=false + 前缀 notes 不是矛盾，是真缺",
+);
+// P2-4：末尾 AI-Agent 署名行剥离
+eq("v04/P2-4 剥末尾署名行与紧邻分隔线", stripTrailingAgentFooter("改动说明第一行\n\n---\n\nAI-Agent: zcode｜模型：GLM-5.4｜基线：main@5ff7bb94"), "改动说明第一行");
+eq("v04/P2-4 连续多行署名全剥", stripTrailingAgentFooter("正文\n**AI-Agent**: zcode｜模型：GLM-5.4\nAI-Agent: zcode｜基线：x"), "正文");
+eq("v04/P2-4 反例：正文中间提到AI-Agent不剥", stripTrailingAgentFooter("首行\n正文中间提到 AI-Agent 的行不碰\n尾行"), "首行\n正文中间提到 AI-Agent 的行不碰\n尾行");
+eq("v04/P2-4 无署名原样", stripTrailingAgentFooter("正文A\n\n正文B"), "正文A\n\n正文B");
+// P2-2：方案正文首行的重复标签行剥离
+eq("v04/P2-2 剥正文首行的重复标签行", stripLeadingLabelLine("【方案编制】施工方案（S3）\n\n## 现状\n断言A"), "## 现状\n断言A");
+eq("v04/P2-2 首行无标签原样", stripLeadingLabelLine("## 现状\n【方案编制】出现在中间不剥"), "## 现状\n【方案编制】出现在中间不剥");
+eq("v04/P2-2 开头空行后的标签行也剥", stripLeadingLabelLine("\n\n【方案编制】施工方案（S3）\n方案正文"), "方案正文");
+// P2-1/P2-2：评论 id 与链接提取
+eq("v04/评论id从链接提取", commentIdOfUrl("https://github.com/wujiren/essay-product/issues/120#issuecomment-7574837839"), "7574837839");
+eq("v04/评论id无链接返回空串", commentIdOfUrl("no url here"), "");
+eq("v04/评论链接从gh stdout提取", commentUrlOfOutput("https://github.com/wujiren/essay-product/issues/120#issuecomment-7574837839\n"), "https://github.com/wujiren/essay-product/issues/120#issuecomment-7574837839");
+eq("v04/评论链接取不到返回空串", commentUrlOfOutput(""), "");
+// P2-1：重整 ask 注入提报原文与核对意见全文
+const reviseAskText = intentReviseAsk("提报原文X", "核对意见Y");
+isTrue("v04/P2-1 重整ask注入原文与核对意见", reviseAskText.includes("提报原文X") && reviseAskText.includes("核对意见Y"), "重整 ask 应带提报原文与核对评论正文");
+isTrue("v04/P2-1 重整ask要求输出尾块", reviseAskText.includes("<!--verdict") && reviseAskText.includes("intentClear") && reviseAskText.includes("gaps"), "重整产出仍是 {intentClear, gaps} 协议");
+// P2-2：重跑注入的检出（拆分型情况说明 + 它对应的方案评论）
+const splitComments11: IssueCommentData[] = [
+  { body: "【方案编制】施工方案 v1（S3）\n方案全文", url: "https://github.com/wujiren/essay-product/issues/121#issuecomment-7575177668" },
+  { body: "【情况说明】issue-to-ready：方案检出需拆分，建议拆分\n……", url: "https://github.com/wujiren/essay-product/issues/121#issuecomment-7575177669" },
+];
+const rerunRef11 = splitRerunRef(splitComments11);
+isTrue(
+  "v04/P2-2 重跑注入：拆分通报+对应方案评论在场",
+  rerunRef11.includes("7575177668") && rerunRef11.includes("拍板记录优先于旧方案") && rerunRef11.includes("不要从零重写"),
+  "注入文本应带方案评论 id、拍板优先级与不重写要求",
+);
+eq("v04/P2-2 无拆分通报不注入", splitRerunRef([{ body: "【方案编制】施工方案 v1（S3）", url: "https://github.com/x/y/issues/1#issuecomment-1" }]), "");
+eq("v04/P2-2 无对应方案评论不注入", splitRerunRef([{ body: "【情况说明】issue-to-ready：方案检出需拆分", url: "https://github.com/x/y/issues/1#issuecomment-2" }]), "");
+eq(
+  "v04/P2-2 方案评论在拆分通报之后不注入",
+  splitRerunRef([
+    { body: "【情况说明】issue-to-ready：方案检出需拆分", url: "https://github.com/x/y/issues/1#issuecomment-2" },
+    { body: "【方案编制】施工方案 v2（S3）", url: "https://github.com/x/y/issues/1#issuecomment-3" },
+  ]),
+  "",
+);
 
 // ────────────────────────── 汇总 ──────────────────────────
 log(`selftest：${passed + failed} 个断言，${passed} 过，${failed} 败`);

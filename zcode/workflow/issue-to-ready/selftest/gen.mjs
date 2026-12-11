@@ -44,7 +44,7 @@ const NAMES = [
   "FOLD_MISSING_ITEM",
   "TRANSIENT_MARKERS",
   "TRANSIENT_NUMERIC",
-  // 纯函数（lineRulerNote 带 log，允许）
+  // 纯函数（logS1LineCount 带 log，允许）
   "normalize",
   "includesNorm",
   "statusOf",
@@ -55,7 +55,6 @@ const NAMES = [
   "fieldStrOr",
   "transferFieldOk",
   "hasTransferFields",
-  "softRange",
   "countSoftLines",
   "verifyOriginalBlock",
   "fnv1a",
@@ -79,7 +78,12 @@ const NAMES = [
   "routeChecklistVerdict",
   "splitChecklistNotes",
   "stripVerdictBlocks",
-  "lineRulerNote",
+  "stripTrailingAgentFooter",
+  "stripLeadingLabelLine",
+  "commentIdOfUrl",
+  "commentUrlOfOutput",
+  "splitRerunRef",
+  "intentReviseAsk",
   "gateEnumProblem",
 ];
 
