@@ -714,12 +714,12 @@ eq(
   true,
 );
 // decisionsChecked 三方自洽（明文行 ↔ 尾块 ↔ 拍板记录事实）
-eq("v06/自洽 无拍板记录+true 过", decisionsConsistent("无拍板记录", true, 0, 0), true);
-eq("v06/自洽 无拍板记录但事实有拍板 → 不过", decisionsConsistent("无拍板记录", true, 1, 0), false);
-eq("v06/自洽 无拍板记录+false 不过", decisionsConsistent("无拍板记录", false, 0, 0), false);
+eq("v06/自洽 无拍板记录+true 过", decisionsConsistent("无【拍板记录】", true, 0, 0), true);
+eq("v06/自洽 无拍板记录但事实有拍板 → 不过", decisionsConsistent("无【拍板记录】", true, 1, 0), false);
+eq("v06/自洽 无拍板记录+false 不过", decisionsConsistent("无【拍板记录】", false, 0, 0), false);
 eq("v06/自洽 一致+true 过", decisionsConsistent("一致", true, 1, 0), true);
 eq("v06/自洽 一致+false 不过", decisionsConsistent("一致", false, 1, 0), false);
-eq("v06/自洽 一致但零拍板记录 → 应写「无拍板记录」", decisionsConsistent("一致", true, 0, 0), false);
+eq("v06/自洽 一致但零拍板记录 → 应写「无【拍板记录】」", decisionsConsistent("一致", true, 0, 0), false);
 eq("v06/自洽 冲突+false+P0 计数 ≥1 过", decisionsConsistent("冲突", false, 1, 2), true);
 eq("v06/自洽 冲突但不进 P0 计数 → 不过（冲突按 §5 属方案侧 P0）", decisionsConsistent("冲突", false, 1, 0), false);
 eq("v06/自洽 冲突+true 自相矛盾", decisionsConsistent("冲突", true, 1, 2), false);
