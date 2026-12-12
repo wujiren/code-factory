@@ -729,6 +729,18 @@ eq("v06/明文行 一致", decisionCheckPlain("裁决：成立——P0 0 · P1 0
 eq("v06/明文行 冲突（带条目）", decisionCheckPlain("裁决：不成立\n拍板对照：冲突（P0-1 与拍板冲突）"), "冲突");
 eq("v06/明文行 无拍板记录", decisionCheckPlain("拍板对照：无【拍板记录】"), "无【拍板记录】");
 eq("v06/明文行 缺行为空", decisionCheckPlain("裁决：成立——P0 0 · P1 0\n正文无对照行"), "");
+// 串联样例（2026-12-12 事故：essay_to_video #64 首次实跑）：上面的单项样例把不带方括号的
+// 「无拍板记录」直接喂给判定函数，两边的字面量各写各的——抽取函数对合规行返回的是带方括号的
+// 「无【拍板记录】」，判定函数却拿它跟不带方括号的比，永不相等。issue 上还没有拍板记录时
+// （首次评审的常态）合规评审必判不自洽，定向重问一次仍不过而停机。实跑里评审员写的正是
+// 规则要求的形态，所以必须按「抽取 → 判定」连起来测。
+const review64Body = "【方案审核】方案评审（第 1 轮）\n\n裁决：有条件成立——P0 0 · P1 1\n拍板对照：无【拍板记录】\n\n评审对象：施工方案 v1";
+eq("v06/串联 #64 无拍板记录的合规评审过自洽", decisionsConsistent(decisionCheckPlain(review64Body), true, 0, 0), true);
+eq("v06/串联 无拍板记录行 + decisionsChecked=false 不过", decisionsConsistent(decisionCheckPlain(review64Body), false, 0, 0), false);
+eq("v06/串联 无拍板记录行但 issue 上有拍板记录不过", decisionsConsistent(decisionCheckPlain(review64Body), true, 1, 0), false);
+eq("v06/串联 一致行 + true 过", decisionsConsistent(decisionCheckPlain("裁决：成立——P0 0 · P1 0\n拍板对照：一致"), true, 1, 0), true);
+eq("v06/串联 冲突行 + false + 进 P0 计数过", decisionsConsistent(decisionCheckPlain("裁决：不成立\n拍板对照：冲突（P0-1 与拍板记录 D1 冲突）"), false, 1, 1), true);
+eq("v06/串联 缺行不过", decisionsConsistent(decisionCheckPlain("裁决：成立——P0 0 · P1 0\n正文无对照行"), true, 0, 0), false);
 eq("v06/decisionComments 只取拍板记录首行", decisionComments([
   { body: "【拍板记录】D1", url: "u1" },
   { body: "正文里提到【拍板记录】字样", url: "u2" },
