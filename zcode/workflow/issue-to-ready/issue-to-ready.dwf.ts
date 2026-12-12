@@ -990,9 +990,11 @@ function decisionStaleAgainstReview(comments: IssueCommentData[]): boolean {
   return decisionIdx >= 0 && decisionIdx > reviewIdx;
 }
 // 评审正文里的「拍板对照：」明文行——取全文第一个命中（ask 要求单独一行，放在裁决行之后）。
-function decisionCheckPlain(body: string): "一致" | "冲突" | "无【拍板记录】" | "" {
+// 明文值只有这四种写法：抽取与判定共用同一组字面量，两边写法再对不上时过不了类型检查。
+type DecisionPlain = "一致" | "冲突" | "无【拍板记录】" | "";
+function decisionCheckPlain(body: string): DecisionPlain {
   const m = body.match(/拍板对照：\s*(一致|冲突|无【拍板记录】)/);
-  return m === null ? "" : (m[1] as "一致" | "冲突" | "无【拍板记录】");
+  return m === null ? "" : (m[1] as DecisionPlain);
 }
 // 「拍板对照：」明文行 ↔ 尾块 decisionsChecked ↔ issue 上拍板记录事实的三方自洽：
 // - 无拍板记录：行必须是「无【拍板记录】」且 decisionsChecked=true（没有可对照的，视为已核）；
@@ -1000,8 +1002,11 @@ function decisionCheckPlain(body: string): "一致" | "冲突" | "无【拍板�
 // - 有冲突：「冲突」+ false，且冲突按协作规范 §5 属方案侧 P0——必须进 P0 计数（p0 ≥ 1），
 //   否则「冲突」不会推动修订（0/0 放行点只认计数）。
 // 明文行缺失 → 不自洽（定向重问补行）。返回 true 才允许路由。
-function decisionsConsistent(plain: string, checked: boolean, decisionCount: number, p0: number): boolean {
-  if (plain === "无拍板记录") return decisionCount === 0 && checked;
+// 2026-12-12 热修：第一支原先写的是不带方括号的「无拍板记录」，与抽取值永不相等——issue 上
+// 还没有拍板记录时（首次评审的常态）合规评审必判不自洽、重问仍不过而停机（essay_to_video #64
+// 实跑）。自测的单项样例把字面量直接喂给判定函数，同样不带方括号，所以一直是绿的。
+function decisionsConsistent(plain: DecisionPlain, checked: boolean, decisionCount: number, p0: number): boolean {
+  if (plain === "无【拍板记录】") return decisionCount === 0 && checked;
   if (plain === "一致") return decisionCount >= 1 && checked;
   if (plain === "冲突") return decisionCount >= 1 && !checked && p0 >= 1;
   return false;

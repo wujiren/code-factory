@@ -127,6 +127,7 @@ const NAMES = [
   "removedLabelAbsent",
   "realStatusLabel",
   // v0.6（第 5 次尝试独立检查）：拍板闭合（时序守卫 + 评审对照自洽）/ 队列形态 / 迁移补救
+  "DecisionPlain",
   "decisionComments",
   "decisionStaleAgainstReview",
   "decisionCheckPlain",
