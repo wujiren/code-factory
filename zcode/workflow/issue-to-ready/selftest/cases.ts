@@ -928,36 +928,100 @@ eq(
 );
 eq("v06/spill stdout 无链接返回空串", issueUrlOfOutput("Created issue #156"), "");
 
-// ────────────────── 第 17 组：方案编制/修订的模型开关（planModel，v0.6 增量） ──────────────────
-// D12 对照入口（essay-common 讨论 44）。三条不变量：① 不传参的运行必须是现行 GLM-5.4$max
-// （默认行为不变）；② 非法值必须被拒——静默回落会让对照数据标错模型；③ 署名 id 与模型引用
-// 由同一个键选出（MREF 表含 model() 调用、不进 snippet，两张表同键靠 planModelIdOf 与 MODELS 对读）。
-eq("planModel 不传 → 默认键 plan（现行 GLM-5.4$max）", planModelKeyOf(undefined), "plan");
-eq("planModel 空串 → 默认键 plan", planModelKeyOf(""), "plan");
-eq("planModel null → 默认键 plan", planModelKeyOf(null), "plan");
-eq("planModel glm → plan", planModelKeyOf("glm"), "plan");
+// ────────────────── 第 17 组：模型分配的两个参数（planModel / glm54Account，v0.6 增量） ──────────────────
+// essay-common 讨论 44「D12」。四条不变量：① 不传参的默认＝方案编制与修订用 MiMo、GLM-5.4 走
+// Start Plan；② 非法值必须被拒——静默回落会让运行记录标错模型；③ 署名 id 与模型引用由同一对键
+// 选出（MREF 表含 model() 调用、不进 snippet，靠带 For 后缀的纯函数与 MODELS 对读来锁）；
+// ④ GLM-5.3-Flash 两行不在账号参数范围内，id 不得被带动。
+const MIMO_ID = "xiaomi-mimo-token-plan/mimo-v2.6-pro$enabled";
+const START_MAX = "account:bigmodel-start-plan/GLM-5.4$max";
+const CODING_MAX = "account:bigmodel-individual-coding-plan/GLM-5.4$max";
+const START_HIGH = "account:bigmodel-start-plan/GLM-5.4$high";
+const CODING_HIGH = "account:bigmodel-individual-coding-plan/GLM-5.4$high";
+// planModel：取值与默认
+eq("planModel 不传 → 默认键 mimo", planModelKeyOf(undefined), "mimo");
+eq("planModel 空串 → 默认键 mimo", planModelKeyOf(""), "mimo");
+eq("planModel null → 默认键 mimo", planModelKeyOf(null), "mimo");
 eq("planModel mimo → mimo", planModelKeyOf("mimo"), "mimo");
+eq("planModel glm → glm", planModelKeyOf("glm"), "glm");
 eq("planModel 不传不报错", planModelArgCheck(undefined), "");
 eq("planModel 空串不报错", planModelArgCheck(""), "");
 eq("planModel null 不报错", planModelArgCheck(null), "");
-eq("planModel glm 不报错", planModelArgCheck("glm"), "");
 eq("planModel mimo 不报错", planModelArgCheck("mimo"), "");
-isTrue("planModel 大小写不认（MIMO 必须拒）", planModelArgCheck("MIMO") !== "", "区分大小写，不得静默回落");
+eq("planModel glm 不报错", planModelArgCheck("glm"), "");
+isTrue("planModel 大小写不认（GLM 必须拒）", planModelArgCheck("GLM") !== "", "区分大小写，不得静默回落");
 isTrue("planModel 前后空白不认（' mimo ' 必须拒）", planModelArgCheck(" mimo ") !== "", "不自动 trim——参数原样生效");
-isTrue("planModel 模型全名不认（mimo-v2.6-pro 必须拒）", planModelArgCheck("mimo-v2.6-pro") !== "", "只认 glm / mimo");
+isTrue("planModel 模型全名不认（mimo-v2.6-pro 必须拒）", planModelArgCheck("mimo-v2.6-pro") !== "", "只认 mimo / glm");
 isTrue("planModel 非字符串拒（数字）", planModelArgCheck(5) !== "", "需要是字符串");
 isTrue("planModel 非字符串拒（数组）", planModelArgCheck(["mimo"]) !== "", "需要是字符串");
 isTrue(
   "planModel 未知值的报错点名收到的值与合法值",
-  planModelArgCheck("gpt").includes("gpt") && planModelArgCheck("gpt").includes("glm") && planModelArgCheck("gpt").includes("mimo"),
+  planModelArgCheck("gpt").includes("gpt") && planModelArgCheck("gpt").includes("mimo") && planModelArgCheck("gpt").includes("glm"),
   "报错要写明收到了什么、只认什么",
 );
-eq("planModel 取值表只有 glm 与 mimo", PLAN_MODEL_VALUES, ["glm", "mimo"]);
+eq("planModel 取值表只有 mimo 与 glm", PLAN_MODEL_VALUES, ["mimo", "glm"]);
 isTrue("planModel 表内每个值都合法", PLAN_MODEL_VALUES.every((v) => planModelArgCheck(v) === ""), "取值表与校验必须一致");
-eq("planModel 默认署名 id＝现行 GLM-5.4$max", planModelIdOf(planModelKeyOf(undefined)), "account:bigmodel-individual-coding-plan/GLM-5.4$max");
-eq("planModel mimo 署名 id 带 $enabled", planModelIdOf("mimo"), "xiaomi-mimo-token-plan/mimo-v2.6-pro$enabled");
-eq("planModel 署名 id 与 MODELS 表同源", [planModelIdOf("plan"), planModelIdOf("mimo")], [MODELS.plan, MODELS.mimo]);
-eq("planModel 两档署名 id 不同（对照数据可按署名区分）", planModelIdOf("plan") !== planModelIdOf("mimo"), true);
+// glm54Account：取值与默认
+eq("glm54Account 不传 → 默认键 start", glm54KeyOf(undefined), "start");
+eq("glm54Account 空串 → 默认键 start", glm54KeyOf(""), "start");
+eq("glm54Account null → 默认键 start", glm54KeyOf(null), "start");
+eq("glm54Account start → start", glm54KeyOf("start"), "start");
+eq("glm54Account coding → coding", glm54KeyOf("coding"), "coding");
+eq("glm54Account 不传不报错", glm54ArgCheck(undefined), "");
+eq("glm54Account 空串不报错", glm54ArgCheck(""), "");
+eq("glm54Account start 不报错", glm54ArgCheck("start"), "");
+eq("glm54Account coding 不报错", glm54ArgCheck("coding"), "");
+isTrue("glm54Account 大小写不认（START 必须拒）", glm54ArgCheck("START") !== "", "区分大小写，不得静默回落");
+isTrue("glm54Account 前后空白不认（' coding ' 必须拒）", glm54ArgCheck(" coding ") !== "", "不自动 trim——参数原样生效");
+isTrue("glm54Account 账号全名不认（bigmodel-start-plan 必须拒）", glm54ArgCheck("bigmodel-start-plan") !== "", "只认 start / coding");
+isTrue("glm54Account 串用另一参数的值不认（glm 必须拒）", glm54ArgCheck("glm") !== "", "两个参数的取值不得互通");
+isTrue("glm54Account 非字符串拒（数字）", glm54ArgCheck(1) !== "", "需要是字符串");
+isTrue(
+  "glm54Account 未知值的报错点名收到的值与合法值",
+  glm54ArgCheck("pro").includes("pro") && glm54ArgCheck("pro").includes("start") && glm54ArgCheck("pro").includes("coding"),
+  "报错要写明收到了什么、只认什么",
+);
+eq("glm54Account 取值表只有 start 与 coding", GLM54_VALUES, ["start", "coding"]);
+isTrue("glm54Account 表内每个值都合法", GLM54_VALUES.every((v) => glm54ArgCheck(v) === ""), "取值表与校验必须一致");
+// 署名 id：默认组合、各组合、与 MODELS 同源
+eq("默认组合的方案编制署名 id＝MiMo", planModelIdFor(planModelKeyOf(undefined), glm54KeyOf(undefined)), MIMO_ID);
+eq("planModel=mimo 时署名与账号无关", [planModelIdFor("mimo", "start"), planModelIdFor("mimo", "coding")], [MIMO_ID, MIMO_ID]);
+eq("planModel=glm＋start → Start Plan 的 GLM-5.4$max", planModelIdFor("glm", "start"), START_MAX);
+eq("planModel=glm＋coding → Individual Coding Plan 的 GLM-5.4$max", planModelIdFor("glm", "coding"), CODING_MAX);
+eq("默认组合的要素核对/评审署名 id＝Start Plan 的 GLM-5.4$high", composeModelIdFor(glm54KeyOf(undefined)), START_HIGH);
+eq("glm54Account=coding 时署名回到 Individual Coding Plan", composeModelIdFor("coding"), CODING_HIGH);
+eq(
+  "各档署名 id 与 MODELS 表同源",
+  [planModelIdFor("mimo", "start"), planModelIdFor("glm", "start"), planModelIdFor("glm", "coding"), composeModelIdFor("start"), composeModelIdFor("coding")],
+  [MODELS.mimo, MODELS.glmStart, MODELS.glmCoding, MODELS.composeStart, MODELS.composeCoding],
+);
+eq(
+  "方案编制的三种署名 id 互不相同（运行记录可按署名区分）",
+  new Set([planModelIdFor("mimo", "start"), planModelIdFor("glm", "start"), planModelIdFor("glm", "coding")]).size,
+  3,
+);
+eq("$max 与 $high 是两个档（编制的 glm 档不得与评审档同 id）", planModelIdFor("glm", "start") !== composeModelIdFor("start"), true);
+eq(
+  "GLM-5.3-Flash 两行不在账号参数范围内（保持 Individual Coding Plan）",
+  [MODELS.flash, MODELS.extract],
+  ["account:bigmodel-individual-coding-plan/GLM-5.3-Flash$high", "account:bigmodel-individual-coding-plan/GLM-5.3-Flash$low"],
+);
+// 账号参数只动账号、不动模型名与档位
+isTrue(
+  "同档换账号只差前缀（GLM-5.4$high）",
+  composeModelIdFor("start").endsWith("GLM-5.4$high") && composeModelIdFor("coding").endsWith("GLM-5.4$high"),
+  "换账号不得顺带换模型或档位",
+);
+isTrue(
+  "同档换账号只差前缀（GLM-5.4$max）",
+  planModelIdFor("glm", "start").endsWith("GLM-5.4$max") && planModelIdFor("glm", "coding").endsWith("GLM-5.4$max"),
+  "换账号不得顺带换模型或档位",
+);
+isTrue(
+  "两个账号是不同的 provider",
+  composeModelIdFor("start").split("/")[0] !== composeModelIdFor("coding").split("/")[0],
+  "start 与 coding 必须指向不同账号",
+);
 
 // ────────────────────────── 汇总 ──────────────────────────
 log(`selftest：${passed + failed} 个断言，${passed} 过，${failed} 败`);
