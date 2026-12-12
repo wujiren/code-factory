@@ -127,6 +127,7 @@ const NAMES = [
   "removedLabelAbsent",
   "realStatusLabel",
   // v0.6（第 5 次尝试独立检查）：拍板闭合（时序守卫 + 评审对照自洽）/ 队列形态 / 迁移补救
+  "DecisionPlain",
   "decisionComments",
   "decisionStaleAgainstReview",
   "decisionCheckPlain",
@@ -152,6 +153,19 @@ const NAMES = [
   "spilloverCreateArgv",
   "parseIssueList",
   "issueUrlOfOutput",
+  // v0.6 增量（essay-common 讨论 44「D12」）：模型分配的两个参数。MREF 表含 model() 调用、
+  // 不进 snippet；带 For 后缀的纯函数与 MODELS 对读，锁「署名 id 与模型引用同键选出」。
+  "PlanModelKey",
+  "Glm54Key",
+  "PLAN_MODEL_VALUES",
+  "GLM54_VALUES",
+  "MODELS",
+  "planModelArgCheck",
+  "planModelKeyOf",
+  "glm54ArgCheck",
+  "glm54KeyOf",
+  "planModelIdFor",
+  "composeModelIdFor",
 ];
 
 // snippet 禁用的 facade 成员（EvalWorkflowSnippet 里它们不存在，见 SKILL.md §16.6）。

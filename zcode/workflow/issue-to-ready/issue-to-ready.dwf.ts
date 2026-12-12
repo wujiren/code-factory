@@ -18,11 +18,30 @@ args:
     type: json
     required: false
     description: 字符串数组（绝对路径）。S2 复现默认拒绝连用检出之外的数据根（.env 数据键经解析与 realpath 落在检出之外的都算——含相对路径、经符号链接指到检出外的与当前不存在的路径；未授权时一律覆盖到程序创建的临时沙箱才能起服：沙箱里只能放拷贝，禁硬链接/符号链接充当可写库，总体积上限 1 GiB，数据搬不进沙箱就如实报 reproduced=false）；把某个数据根列入本参数，即视为本次运行显式授权复现服务连用它（如实落点）；.env 读不了（权限等）时拒绝起服复现。程序在复现返回后与运行终态各做一次有界改动核查并在报告/结论里公布改动清单。默认 []。
+  planModel:
+    type: string
+    required: false
+    description: 方案编制（S3）与方案修订（S5）用的模型。mimo 等于 xiaomi-mimo-token-plan/mimo-v2.6-pro$enabled，是默认；glm 等于 GLM-5.4$max（走哪个账号见 glm54Account）。只认这两个值且区分大小写，其余值入口即停、不写 issue；不传或传空串按 mimo。
+  glm54Account:
+    type: string
+    required: false
+    description: GLM-5.4 走哪个账号。作用于要素核对、方案评审、bug/feature 的正文编制，以及 planModel 为 glm 时的方案编制与修订。start 等于 Start Plan，是默认；coding 等于 Individual Coding Plan。只认这两个值且区分大小写，其余值入口即停、不写 issue；不传或传空串按 start。GLM-5.3-Flash 的各环节不在本参数范围内（Start Plan 没有这个模型）。
 */
 
 // ============================================================================
 // issue-to-ready v0.6 —— 把一个 GitHub issue 按状态机推进到 status:ready
 // 设计源：wujiren/essay-common discussion #18（方案与详细配置，10 节）
+//
+// v0.6 增量（模型分配，essay-common 讨论 44「D12」；默认值由维护者 2026-12-12 定）：
+// - S3 方案编制与 S5 方案修订默认改用 MiMo（xiaomi-mimo-token-plan/mimo-v2.6-pro$enabled）。
+//   评审位的错没有下游兜底，所以未经验证的模型放在「错了有人接」的编制位；评审位本身不动。
+//   参数 planModel 可切回 glm（GLM-5.4$max）。
+// - GLM-5.4 的各处（要素核对、方案评审、bug/feature 的正文编制，以及 planModel 为 glm 时的
+//   方案编制与修订）默认改走 Start Plan 账号；参数 glm54Account 可切回 coding（Individual
+//   Coding Plan）。GLM-5.3-Flash 各环节不动（Start Plan 没有这个模型）。
+// - 两个参数都只认约定的取值（区分大小写），其余值入口即停——不静默回落，回落会让运行记录
+//   标错模型。模型引用与评论署名由同一处选出，署名不可能与实际模型对不上。
+// - 正文编制不换模型：要素核对只查齐备性，转办 task 更是没有方案评审（讨论 44 评审意见 P1-1）。
 //
 // v0.6（按第 1 轮独立检查第 5 次尝试修订，essay-common #18#discussioncomment-20298136；
 // 另落 essay-common#26 的两条缺口，规则出处 #18#discussioncomment-20294033）：
@@ -267,6 +286,35 @@ if (issueNum <= 0) {
 }
 const issueRef = String(issueNum);
 
+// 模型分配的两个参数（essay-common 讨论 44「D12」）：方案编制/修订用哪个模型、GLM-5.4 走哪个
+// 账号。都只认约定的取值；非法值入口即停——不静默回落到默认，回落会让运行记录标错模型。
+const planModelProblem = planModelArgCheck(args.planModel);
+if (planModelProblem !== "") {
+  return {
+    conclusion: `参数不合法：planModel ${planModelProblem}。`,
+    issue: -1,
+    repo,
+    stopped: true,
+    reason: `args.planModel 不合法：${String(args.planModel)}（只认 mimo / glm，区分大小写）`,
+    verified: [],
+    notCovered: [],
+  };
+}
+const planModelKey = planModelKeyOf(args.planModel);
+const glm54Problem = glm54ArgCheck(args.glm54Account);
+if (glm54Problem !== "") {
+  return {
+    conclusion: `参数不合法：glm54Account ${glm54Problem}。`,
+    issue: -1,
+    repo,
+    stopped: true,
+    reason: `args.glm54Account 不合法：${String(args.glm54Account)}（只认 start / coding，区分大小写）`,
+    verified: [],
+    notCovered: [],
+  };
+}
+const glm54Key = glm54KeyOf(args.glm54Account);
+
 const checkoutArg = args.checkout;
 const checkout = typeof checkoutArg === "string" && checkoutArg.trim() !== "" ? checkoutArg.trim() : "";
 
@@ -289,32 +337,90 @@ const OLD_LABELS: string[] = ["needs-info", "needs-decision"];
 const GATE_TARGETS: string[] = ["clarifying", "reproducing", "proposal", "proposal-review", "blocked"];
 
 // MODELS 是模型 id 字符串表：只用于评论署名的「模型：」一行。
+// GLM-5.4 按账号分键（Start Plan / Individual Coding Plan）。
 const MODELS = {
-  plan: "account:bigmodel-individual-coding-plan/GLM-5.4$max",
-  compose: "account:bigmodel-individual-coding-plan/GLM-5.4$high",
+  mimo: "xiaomi-mimo-token-plan/mimo-v2.6-pro$enabled",
+  glmStart: "account:bigmodel-start-plan/GLM-5.4$max",
+  glmCoding: "account:bigmodel-individual-coding-plan/GLM-5.4$max",
+  composeStart: "account:bigmodel-start-plan/GLM-5.4$high",
+  composeCoding: "account:bigmodel-individual-coding-plan/GLM-5.4$high",
   flash: "account:bigmodel-individual-coding-plan/GLM-5.3-Flash$high",
   extract: "account:bigmodel-individual-coding-plan/GLM-5.3-Flash$low",
 };
 // MREF 是 agent() 用的模型引用表。契约要求 persona.model 是「模型 id 字面量或 model()
 // 产生的 ModelRef」，间接引用只认 model() 表（patterns.md #13）；两张表的 id 必须同步。
 const MREF = {
-  plan: model("account:bigmodel-individual-coding-plan/GLM-5.4$max"),
-  compose: model("account:bigmodel-individual-coding-plan/GLM-5.4$high"),
+  mimo: model("xiaomi-mimo-token-plan/mimo-v2.6-pro$enabled"),
+  glmStart: model("account:bigmodel-start-plan/GLM-5.4$max"),
+  glmCoding: model("account:bigmodel-individual-coding-plan/GLM-5.4$max"),
+  composeStart: model("account:bigmodel-start-plan/GLM-5.4$high"),
+  composeCoding: model("account:bigmodel-individual-coding-plan/GLM-5.4$high"),
   flash: model("account:bigmodel-individual-coding-plan/GLM-5.3-Flash$high"),
   extract: model("account:bigmodel-individual-coding-plan/GLM-5.3-Flash$low"),
 };
 
+// 模型分配（essay-common 讨论 44「D12」）。带 For 后缀的是纯函数（进自测）；不带的是脚本里
+// 实际调用的包装，读入口算好的键。模型引用与评论署名的 id 总是由同一对键选出，署名不可能
+// 与实际模型对不上。
+// - 方案编制（S3）与方案修订（S5）：按 planModelKeyOf 选——mimo（默认）或 glm（账号随键）。
+//   MiMo 的档位枚举是 enabled/disabled（推理开关），不是 GLM 的 low/high/max，两者不可比。
+// - GLM-5.4$high（要素核对、方案评审、bug/feature 的正文编制）：composeRef / composeModelId，
+//   账号默认 Start Plan。要素核对与方案评审是裁决位（错了没有下游兜底），模型不换，只换账号。
+type PlanModelKey = "mimo" | "glm";
+type Glm54Key = "start" | "coding";
+const PLAN_MODEL_VALUES: string[] = ["mimo", "glm"];
+const GLM54_VALUES: string[] = ["start", "coding"];
+function planModelArgCheck(raw: unknown): string {
+  if (raw === undefined || raw === null || raw === "") return "";
+  if (typeof raw !== "string") return "需要是字符串（mimo 或 glm）";
+  if (PLAN_MODEL_VALUES.includes(raw)) return "";
+  return `不认识「${raw}」（只认 mimo / glm，区分大小写）`;
+}
+function planModelKeyOf(raw: unknown): PlanModelKey {
+  return raw === "glm" ? "glm" : "mimo";
+}
+function glm54ArgCheck(raw: unknown): string {
+  if (raw === undefined || raw === null || raw === "") return "";
+  if (typeof raw !== "string") return "需要是字符串（start 或 coding）";
+  if (GLM54_VALUES.includes(raw)) return "";
+  return `不认识「${raw}」（只认 start / coding，区分大小写）`;
+}
+function glm54KeyOf(raw: unknown): Glm54Key {
+  return raw === "coding" ? "coding" : "start";
+}
+function planModelIdFor(key: PlanModelKey, acct: Glm54Key): string {
+  return key === "mimo" ? MODELS.mimo : acct === "start" ? MODELS.glmStart : MODELS.glmCoding;
+}
+function composeModelIdFor(acct: Glm54Key): string {
+  return acct === "start" ? MODELS.composeStart : MODELS.composeCoding;
+}
+function planModelRefOf(key: PlanModelKey): ModelRef {
+  return key === "mimo" ? MREF.mimo : glm54Key === "start" ? MREF.glmStart : MREF.glmCoding;
+}
+function planModelIdOf(key: PlanModelKey): string {
+  return planModelIdFor(key, glm54Key);
+}
+function composeRef(): ModelRef {
+  return glm54Key === "start" ? MREF.composeStart : MREF.composeCoding;
+}
+function composeModelId(): string {
+  return composeModelIdFor(glm54Key);
+}
+log(`方案编制/修订模型：planModel=${planModelKey} → ${planModelIdOf(planModelKey)}`);
+log(`GLM-5.4 账号：glm54Account=${glm54Key} → 要素核对/评审用 ${composeModelId()}`);
+
 // v0.2（P1-4）：正文编制员按 issue 类型分档——task/chore/docs 的正文编制本质是把既有
-// 文本重新编排，用 GLM-5.3-Flash$high；bug/feature 保持 GLM-5.4$high（独立检查 P1-4）。
-// 两张模型表（MODELS / MREF）取同一键，id 自动同步；契约允许在运行时于 ModelRef 间选择。
+// 文本重新编排，用 GLM-5.3-Flash$high；bug/feature 用 GLM-5.4$high（独立检查 P1-4；账号随
+// glm54Account）。两张模型表（MODELS / MREF）取同一键，id 自动同步；契约允许在运行时于
+// ModelRef 间选择。
 function isLightComposeType(issueType: string): boolean {
   return issueType === "task" || issueType === "chore" || issueType === "docs";
 }
 function bodyWriterRef(issueType: string): ModelRef {
-  return isLightComposeType(issueType) ? MREF.flash : MREF.compose;
+  return isLightComposeType(issueType) ? MREF.flash : composeRef();
 }
 function bodyWriterModelId(issueType: string): string {
-  return isLightComposeType(issueType) ? MODELS.flash : MODELS.compose;
+  return isLightComposeType(issueType) ? MODELS.flash : composeModelId();
 }
 
 const REVIEW_CAP = 5;
@@ -884,9 +990,11 @@ function decisionStaleAgainstReview(comments: IssueCommentData[]): boolean {
   return decisionIdx >= 0 && decisionIdx > reviewIdx;
 }
 // 评审正文里的「拍板对照：」明文行——取全文第一个命中（ask 要求单独一行，放在裁决行之后）。
-function decisionCheckPlain(body: string): "一致" | "冲突" | "无【拍板记录】" | "" {
+// 明文值只有这四种写法：抽取与判定共用同一组字面量，两边写法再对不上时过不了类型检查。
+type DecisionPlain = "一致" | "冲突" | "无【拍板记录】" | "";
+function decisionCheckPlain(body: string): DecisionPlain {
   const m = body.match(/拍板对照：\s*(一致|冲突|无【拍板记录】)/);
-  return m === null ? "" : (m[1] as "一致" | "冲突" | "无【拍板记录】");
+  return m === null ? "" : (m[1] as DecisionPlain);
 }
 // 「拍板对照：」明文行 ↔ 尾块 decisionsChecked ↔ issue 上拍板记录事实的三方自洽：
 // - 无拍板记录：行必须是「无【拍板记录】」且 decisionsChecked=true（没有可对照的，视为已核）；
@@ -894,8 +1002,11 @@ function decisionCheckPlain(body: string): "一致" | "冲突" | "无【拍板�
 // - 有冲突：「冲突」+ false，且冲突按协作规范 §5 属方案侧 P0——必须进 P0 计数（p0 ≥ 1），
 //   否则「冲突」不会推动修订（0/0 放行点只认计数）。
 // 明文行缺失 → 不自洽（定向重问补行）。返回 true 才允许路由。
-function decisionsConsistent(plain: string, checked: boolean, decisionCount: number, p0: number): boolean {
-  if (plain === "无拍板记录") return decisionCount === 0 && checked;
+// 2026-12-12 热修：第一支原先写的是不带方括号的「无拍板记录」，与抽取值永不相等——issue 上
+// 还没有拍板记录时（首次评审的常态）合规评审必判不自洽、重问仍不过而停机（essay_to_video #64
+// 实跑）。自测的单项样例把字面量直接喂给判定函数，同样不带方括号，所以一直是绿的。
+function decisionsConsistent(plain: DecisionPlain, checked: boolean, decisionCount: number, p0: number): boolean {
+  if (plain === "无【拍板记录】") return decisionCount === 0 && checked;
   if (plain === "一致") return decisionCount >= 1 && checked;
   if (plain === "冲突") return decisionCount >= 1 && !checked && p0 >= 1;
   return false;
@@ -2215,8 +2326,8 @@ const MARKER_EXTRACT_SYSTEM = [
 // 持久 subagent：仅两处刻意保留上下文（essay-common #18 §6）
 // - P1：S3 编制 = S5 修订同人（修订要记得当初取舍）
 // - V1：评审环前两轮同一评审员（评级标尺一致）；第 3 轮起换全新评审员
-const persistentPlanner = agent("方案编制者", { system: PLANNER_SYSTEM, model: MREF.plan });
-const leadReviewer = agent("方案评审员", { system: LEAD_REVIEWER_SYSTEM, model: MREF.compose });
+const persistentPlanner = agent("方案编制者", { system: PLANNER_SYSTEM, model: planModelRefOf(planModelKey) });
+const leadReviewer = agent("方案评审员", { system: LEAD_REVIEWER_SYSTEM, model: composeRef() });
 
 // ────────────────────────── ask 文本构造 ──────────────────────────
 function intentAsk(issueType: string): string {
@@ -3458,7 +3569,7 @@ while (queue.length > 0) {
       }
       // C2 要素清单核对（每轮全新，只看新正文）
       checkSeq += 1;
-      const c2 = agent(`要素清单核对员-${checkSeq}`, { system: CHECKLIST_SYSTEM, model: MREF.compose });
+      const c2 = agent(`要素清单核对员-${checkSeq}`, { system: CHECKLIST_SYSTEM, model: composeRef() });
       const c2Raw = await c2.ask<string>(checklistAsk(bodyText, issueType));
       extractSeq += 1;
       // v0.3（P0-1）：三字段协议 {elementsComplete, missing, unfixableNotes}——先经
@@ -3471,7 +3582,7 @@ while (queue.length > 0) {
         return await stopWithNotice(
           "【情况说明】issue-to-ready 停止：S1 要素核对的 verdict 无法解析或首行与尾块不一致",
           ["三字段尾块（elementsComplete / missing / unfixableNotes）经四层降级链仍拿不到，或首行裁决与尾块（含 elementsComplete=true 而 notes 含「必要要素：」前缀的自相矛盾形态，v0.4 P1-1）经定向重问仍不一致——两个信号都不单独采信"],
-          MODELS.compose,
+          composeModelId(),
         );
       }
       const route = routeChecklistVerdict(gotC2.complete, gotC2.missing);
@@ -3486,8 +3597,8 @@ while (queue.length > 0) {
               "程序备注（非阻断，不影响要素齐备判定与状态推进）——编制员声明无法从现有材料补齐、且本次核对确认理由成立的待补项：",
               ...gotC2.unfixableNotes.map((n) => `- ${n}`),
             ].join("\n");
-      if (!(await postComment(`【方案审核】要素清单核对（S1·第 ${s1Round} 次）`, gotC2.body + noteBlock, MODELS.compose, gotC2.json))) {
-        return await stopWithNotice("【情况说明】issue-to-ready 停止：S1 核对评论发布失败", ["gh issue comment 退出码非 0"], MODELS.compose);
+      if (!(await postComment(`【方案审核】要素清单核对（S1·第 ${s1Round} 次）`, gotC2.body + noteBlock, composeModelId(), gotC2.json))) {
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：S1 核对评论发布失败", ["gh issue comment 退出码非 0"], composeModelId());
       }
       if (route === "pass") {
         s1Fails = 0;
@@ -3507,7 +3618,7 @@ while (queue.length > 0) {
             ...notes.plain.map((n) => `待补备注（非缺失，不拦）：${n}`),
             `回退点：由提报人/维护者补齐必要要素（评论或正文）后，从 status:${currentLabel} 重跑`,
           ],
-          MODELS.compose,
+          composeModelId(),
           currentLabel,
         );
       }
@@ -3522,7 +3633,7 @@ while (queue.length > 0) {
             ...(gotC2.unfixableNotes.length > 0 ? ["另有编制员声明不可补的待补备注（非缺失，见最新一条核对评论）：", ...gotC2.unfixableNotes] : []),
             "回退点：issue 上最新一条【方案审核】要素清单核对评论（缺失清单）——按它补齐正文后，从 status:" + currentLabel + " 重跑",
           ],
-          MODELS.compose,
+          composeModelId(),
           currentLabel,
         );
       }
@@ -3530,7 +3641,7 @@ while (queue.length > 0) {
       pendingMissing = gotC2.missing;
     }
     const mvS1 = await moveToHead();
-    if (!mvS1.ok) return await stopOnMoveFailure(mvS1, MODELS.compose);
+    if (!mvS1.ok) return await stopOnMoveFailure(mvS1, composeModelId());
     if (transferTask) {
       // 转办 task 三字段齐备（入口已程序校验）：免 S3–S6 直达 ready（协作规范 §7 档一）
       // v0.6（P2-3）：ready 事件带读回标签（mvS1 为短路时读回为空，如实标 false）。
@@ -3853,7 +3964,7 @@ while (queue.length > 0) {
     }
   } else if (step === "S3") {
     phase("编制施工方案");
-    if (steps > STEP_CAP) return await capStop(MODELS.plan);
+    if (steps > STEP_CAP) return await capStop(planModelIdOf(planModelKey));
     const pc = await precheck(currentLabel);
     if (typeof pc === "string") return stopExternal(pc);
     const guardBefore = await snapshotCheckout();
@@ -3871,7 +3982,7 @@ while (queue.length > 0) {
       { key: "spillover", kind: "spillist" },
     ], `方案-verdict提取-${planVersion}`);
     if (got === null) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案的 verdict 无法解析", ["四层降级链走完仍拿不到 {done, splitNeeded}"], MODELS.plan);
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案的 verdict 无法解析", ["四层降级链走完仍拿不到 {done, splitNeeded}"], planModelIdOf(planModelKey));
     }
     const splitNeeded = fieldBoolOr(got.fields, "splitNeeded", false);
     const done = fieldBoolOr(got.fields, "done", false);
@@ -3884,23 +3995,23 @@ while (queue.length > 0) {
       return await stopWithNotice(
         "【情况说明】issue-to-ready 停止：S3 期间检出被改动",
         ["S3 方案编制前后 git status --porcelain 不一致（checkout 只读守卫）", `差异文件：${diffLinesOf(guardAfter)}`, "程序按只读守卫不回滚，请人工核查"],
-        MODELS.plan,
+        planModelIdOf(planModelKey),
       );
     }
     if (!done) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案编制未完成", ["编制者回报 done=false（未产出可用方案），明细见其回答上下文"], MODELS.plan);
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案编制未完成", ["编制者回报 done=false（未产出可用方案），明细见其回答上下文"], planModelIdOf(planModelKey));
     }
     extractSeq += 1;
     // v0.4（P2-2）：方案全文提取提前到 splitNeeded 分支之前——拆分路径也要先发方案评论
     //（verdict 尾块随方案留痕，v0.3 整份方案塞进【情况说明】、尾块不留 issue）。
     let payload = await obtainMarked(persistentPlanner, raw, PLAN_BEGIN, PLAN_END, `方案全文提取-${planVersion}`);
     if (payload === null) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案全文标记缺失", ["<!--plan-begin--> / <!--plan-end--> 标记缺失或不配对，四层降级链走完仍提取不到"], MODELS.plan);
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案全文标记缺失", ["<!--plan-begin--> / <!--plan-end--> 标记缺失或不配对，四层降级链走完仍提取不到"], planModelIdOf(planModelKey));
     }
     // v0.6（#26 缺口 2）：拍板越界内容转出——先校验、后开 issue、回填 §11 占位符，最后才发布
     // 方案评论（拆分与否两条路都要走；发布出去的方案里不能留 {{spill:N}} 占位符）。
-    const spill = await handleSpillover(persistentPlanner, raw, got.fields, payload.text, pc.comments, MODELS.plan);
-    if (spill.kind === "stop") return await stopWithNotice(spill.title, spill.lines, MODELS.plan);
+    const spill = await handleSpillover(persistentPlanner, raw, got.fields, payload.text, pc.comments, planModelIdOf(planModelKey));
+    if (spill.kind === "stop") return await stopWithNotice(spill.title, spill.lines, planModelIdOf(planModelKey));
     if (spill.kind === "done") {
       payload = { text: spill.text, outside: payload.outside };
       got.fields = spill.fields !== null ? spill.fields : got.fields;
@@ -3913,9 +4024,9 @@ while (queue.length > 0) {
       // 含 verdict 尾块留痕）；随后只发一条简短【情况说明】通报，口径与 enterBlocked 对齐
       //（当前停在 / 谁解除 / 回退点 / 重跑会怎样），重跑说明如实：S3 会重新编制，但程序会
       // 注入本方案评论与其后的拍板记录。
-      const planUrl = await postCommentCapture(`【方案编制】施工方案 v${planVersion}（S3）`, stripLeadingLabelLine(payload.text), MODELS.plan, got.json);
+      const planUrl = await postCommentCapture(`【方案编制】施工方案 v${planVersion}（S3）`, stripLeadingLabelLine(payload.text), planModelIdOf(planModelKey), got.json);
       if (planUrl === "") {
-        return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案评论发布失败", ["gh issue comment 退出码非 0"], MODELS.plan);
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案评论发布失败", ["gh issue comment 退出码非 0"], planModelIdOf(planModelKey));
       }
       latestPlanUrl = planUrl;
       const planId = commentIdOfUrl(planUrl);
@@ -3947,7 +4058,7 @@ while (queue.length > 0) {
             : `续跑方式：确认真实标签后重跑本 workflow——S3 会重新编制方案（不是直接复用旧方案进入评审），但程序会把 issue 上已有的方案评论与其后的拍板记录注入编制指令：在它们的基础上编制，拍板记录优先于旧方案。`,
           "本条为情况说明，不请求动作；blocked 仅用于工作单元卡死（协作规范 §4.1），解除是外部事件。",
         ].join("\n"),
-        MODELS.plan,
+        planModelIdOf(planModelKey),
         null,
       );
       if (!noticePosted) log("拆分通报评论发布失败");
@@ -3969,16 +4080,16 @@ while (queue.length > 0) {
     // v0.4（P2-2）：发布点剥掉正文首行的重复标签行（#121 实跑：方案正文首行自带第二个
     // 标签样式的标题行）——一条评论只留一个首行标签。
     // v0.5（P2-8）：发布点用指针版捕获评论链接，S4 评审注入评审对象，免每次全量扫 issue 评论。
-    const planUrlS3 = await postCommentCapture(`【方案编制】施工方案 v${planVersion}（S3）`, stripLeadingLabelLine(payload.text), MODELS.plan, got.json);
+    const planUrlS3 = await postCommentCapture(`【方案编制】施工方案 v${planVersion}（S3）`, stripLeadingLabelLine(payload.text), planModelIdOf(planModelKey), got.json);
     if (planUrlS3 === "") {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案评论发布失败", ["gh issue comment 退出码非 0"], MODELS.plan);
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案评论发布失败", ["gh issue comment 退出码非 0"], planModelIdOf(planModelKey));
     }
     latestPlanUrl = planUrlS3;
     const mvS3 = await moveToHead();
-    if (!mvS3.ok) return await stopOnMoveFailure(mvS3, MODELS.plan);
+    if (!mvS3.ok) return await stopOnMoveFailure(mvS3, planModelIdOf(planModelKey));
   } else if (step === "S4") {
     phase("评审方案");
-    if (steps > STEP_CAP) return await capStop(MODELS.compose);
+    if (steps > STEP_CAP) return await capStop(composeModelId());
     const pc = await precheck(currentLabel);
     if (typeof pc === "string") return stopExternal(pc);
     reviewRound += 1;
@@ -3986,7 +4097,7 @@ while (queue.length > 0) {
       return await enterBlocked(
         `评审环已到兜底上限 ${REVIEW_CAP} 轮仍未收敛`,
         [`本轮评审前计数仍不达标（评审轮次 ${reviewRound - 1}）`, "规范本身无轮次上限，workflow 按护栏停", "回退点：issue 上最新一条【方案审核】方案评审评论（末轮意见）"],
-        MODELS.compose,
+        composeModelId(),
         currentLabel,
       );
     }
@@ -3996,7 +4107,7 @@ while (queue.length > 0) {
     if (reviewRound >= 3) {
       // 防锚定：第 3 轮起每轮换全新评审员终审
       freshReviewSeq += 1;
-      reviewer = agent(`评审员-第${reviewRound}轮-${freshReviewSeq}`, { system: FRESH_REVIEWER_SYSTEM, model: MREF.compose });
+      reviewer = agent(`评审员-第${reviewRound}轮-${freshReviewSeq}`, { system: FRESH_REVIEWER_SYSTEM, model: composeRef() });
     }
     // v0.5：resumed = 从评审/修订状态切入（round 1 也按复审口径，P2-6）；planRef 注入评审
     // 对象（P2-8；续跑取不到时为空串，评审员仍自行扫描）。
@@ -4010,7 +4121,7 @@ while (queue.length > 0) {
     ];
     let got = await obtainFields(reviewer, raw, REVIEW_NEEDS, `评审-verdict提取-第${reviewRound}轮`);
     if (got === null) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S4 评审的 verdict 无法解析", ["四层降级链走完仍拿不到 {p0, p1, decisionsChecked}"], MODELS.compose);
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S4 评审的 verdict 无法解析", ["四层降级链走完仍拿不到 {p0, p1, decisionsChecked}"], composeModelId());
     }
     // ── v0.6（P1-1）：拍板对照的明文行 ↔ 尾块 decisionsChecked ↔ 拍板记录事实的自洽校验
     //（沿用定向重问一次的做法；评审正文在校验通过前不发布——「冲突」形态推动 P0 修订、
@@ -4029,7 +4140,7 @@ while (queue.length > 0) {
       const p02 = got2 === null ? -1 : fieldIntOr(got2.fields, "p0", -1);
       if (got2 === null || !decisionsConsistent(plain2, checked2, decisionCount, p02)) {
         // 校验不过：正文先留痕发布（不带尾块——不得被后续运行当成有效评审解析），再停止并指明原因
-        const salvagePosted = await postComment(`【方案审核】方案评审（第 ${reviewRound} 轮·拍板对照校验未过，结论仅供参考）`, got.body, MODELS.compose, null);
+        const salvagePosted = await postComment(`【方案审核】方案评审（第 ${reviewRound} 轮·拍板对照校验未过，结论仅供参考）`, got.body, composeModelId(), null);
         if (!salvagePosted) log("评审未过校验正文的留痕评论发布失败");
         return await stopWithNotice(
           "【情况说明】issue-to-ready 停止：S4 评审的拍板对照自洽校验未过",
@@ -4038,20 +4149,20 @@ while (queue.length > 0) {
             "自洽规则：无【拍板记录】→「拍板对照：无【拍板记录】」+ decisionsChecked=true；有拍板记录且对照一致 →「一致」+ true；有冲突 →「冲突（列条目）」+ false 且冲突必须列为 P0 意见（协作规范 §5：与拍板记录冲突属方案侧 P0）。",
             "评审正文已带「拍板对照校验未过，结论仅供参考」标题留痕在 issue 上（不含尾块）。修复后直接重跑即可（入口按标签断点切入）。",
           ],
-          MODELS.compose,
+          composeModelId(),
         );
       }
       got = got2;
     }
-    if (!(await postComment(`【方案审核】方案评审（第 ${reviewRound} 轮）`, got.body, MODELS.compose, got.json))) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S4 评审评论发布失败", ["gh issue comment 退出码非 0"], MODELS.compose);
+    if (!(await postComment(`【方案审核】方案评审（第 ${reviewRound} 轮）`, got.body, composeModelId(), got.json))) {
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S4 评审评论发布失败", ["gh issue comment 退出码非 0"], composeModelId());
     }
     const guardAfter = await snapshotCheckout();
     if (guardBefore !== null && guardAfter !== null && guardBefore !== guardAfter) {
       return await stopWithNotice(
         "【情况说明】issue-to-ready 停止：S4 期间检出被改动",
         ["S4 方案评审前后 git status --porcelain 不一致（checkout 只读守卫）", `差异文件：${diffLinesOf(guardAfter)}`, "程序按只读守卫不回滚，请人工核查"],
-        MODELS.compose,
+        composeModelId(),
       );
     }
     const p0 = fieldIntOr(got.fields, "p0", -1);
@@ -4074,7 +4185,7 @@ while (queue.length > 0) {
         return await stopWithNotice(
           "【情况说明】issue-to-ready 停止：S4→S6 迁移前无法核对拍板闭合",
           ["读取 issue 评论失败（gh 调用失败或返回不可解析）——迁移 gate 前必须核对「方案 §14 挡施工条目是否已有【拍板记录】」与拍板时序守卫（协作规范 §15）"],
-          MODELS.compose,
+          composeModelId(),
         );
       }
       const decisionPosted = decisionComments(freshIssue.comments).length > 0;
@@ -4096,7 +4207,7 @@ while (queue.length > 0) {
             ? "方案 §14 存在自标「挡施工」的待拍板条目且无【拍板记录】——评审 0/0 后按协作规范 §15 停在等拍板，不迁 gate"
             : "方案评论缺 pendingDecision 字段且无法程序判定拍板闭合——按保守口径停在等拍板，不迁 gate",
           decisionLines,
-          MODELS.compose,
+          composeModelId(),
           currentLabel,
         );
       }
@@ -4106,20 +4217,20 @@ while (queue.length > 0) {
         report({ event: "decision-guard", issue: issueNum, repo, round: reviewRound });
         queue.unshift("S4");
         const mvGuard = await moveToHead();
-        if (!mvGuard.ok) return await stopOnMoveFailure(mvGuard, MODELS.compose);
+        if (!mvGuard.ok) return await stopOnMoveFailure(mvGuard, composeModelId());
       } else {
         const mvGate = await moveToHead();
-        if (!mvGate.ok) return await stopOnMoveFailure(mvGate, MODELS.compose);
+        if (!mvGate.ok) return await stopOnMoveFailure(mvGate, composeModelId());
       }
     } else {
       // 纯计数终止的对面：有 P0/P1 → S5 修订后必再审
       queue.unshift("S5");
       const mvRevise = await moveToHead();
-      if (!mvRevise.ok) return await stopOnMoveFailure(mvRevise, MODELS.compose);
+      if (!mvRevise.ok) return await stopOnMoveFailure(mvRevise, composeModelId());
     }
   } else if (step === "S5") {
     phase("按评审意见修订方案");
-    if (steps > STEP_CAP) return await capStop(MODELS.plan);
+    if (steps > STEP_CAP) return await capStop(planModelIdOf(planModelKey));
     const pc = await precheck(currentLabel);
     if (typeof pc === "string") return stopExternal(pc);
     const guardBefore = await snapshotCheckout();
@@ -4133,7 +4244,7 @@ while (queue.length > 0) {
     // 方案评论链接 + 整篇评审正文 + 拍板记录链接。「记得当初取舍」外包给 issue 留痕；
     // REVISE_FRESH_AGENT=false 时回退 v0.5 行为（persistentPlanner 同人），下一轮拿数据对比。
     const planner = REVISE_FRESH_AGENT
-      ? agent(`方案修订者-v${planVersion}`, { system: PLANNER_SYSTEM, model: MREF.plan })
+      ? agent(`方案修订者-v${planVersion}`, { system: PLANNER_SYSTEM, model: planModelRefOf(planModelKey) })
       : persistentPlanner;
     const baselineRef = latestPlanUrl === ""
       ? `issue 上最新一条【方案编制】施工方案/方案修订评论（gh issue view ${issueRef} -R ${repo} --json comments 自行找）`
@@ -4148,10 +4259,10 @@ while (queue.length > 0) {
       { key: "spillover", kind: "spillist" },
     ], `修订-verdict提取-${planVersion}`);
     if (got === null) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 修订的 verdict 无法解析", ["四层降级链走完仍拿不到 {done, pendingDecision, spillover}"], MODELS.plan);
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 修订的 verdict 无法解析", ["四层降级链走完仍拿不到 {done, pendingDecision, spillover}"], planModelIdOf(planModelKey));
     }
     if (!fieldBoolOr(got.fields, "done", false)) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 方案修订未完成", ["编制者回报 done=false（未产出修订稿）"], MODELS.plan);
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 方案修订未完成", ["编制者回报 done=false（未产出修订稿）"], planModelIdOf(planModelKey));
     }
     // v0.5（P1-3）：修订碰过 §14 时如实更新（新增挡施工条目 → true；已拍板定案移除 → false）。
     pendingDecision = fieldBoolOr(got.fields, "pendingDecision", false);
@@ -4159,11 +4270,11 @@ while (queue.length > 0) {
     extractSeq += 1;
     let payload = await obtainMarked(planner, raw, PLAN_BEGIN, PLAN_END, `修订全文提取-${planVersion}`);
     if (payload === null) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 修订稿标记缺失", ["<!--plan-begin--> / <!--plan-end--> 标记缺失或不配对，四层降级链走完仍提取不到"], MODELS.plan);
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 修订稿标记缺失", ["<!--plan-begin--> / <!--plan-end--> 标记缺失或不配对，四层降级链走完仍提取不到"], planModelIdOf(planModelKey));
     }
     // v0.6（#26 缺口 2）：修订稿的 spillover 转出——先校验、后开 issue、回填占位符，再发布。
-    const spill = await handleSpillover(planner, raw, got.fields, payload.text, pc.comments, MODELS.plan);
-    if (spill.kind === "stop") return await stopWithNotice(spill.title, spill.lines, MODELS.plan);
+    const spill = await handleSpillover(planner, raw, got.fields, payload.text, pc.comments, planModelIdOf(planModelKey));
+    if (spill.kind === "stop") return await stopWithNotice(spill.title, spill.lines, planModelIdOf(planModelKey));
     if (spill.kind === "done") {
       payload = { text: spill.text, outside: payload.outside };
       got.fields = spill.fields !== null ? spill.fields : got.fields;
@@ -4174,9 +4285,9 @@ while (queue.length > 0) {
     // 打回修订一致）；v0.3 硬编码的【执行处置】语义（声称做事必附验证证据）盖不住「待再审」。
     // reviewAsk 对【方案编制】/【执行处置】的双匹配保留一个版本期，兼容旧评论。
     // v0.5（P2-8）：发布点用指针版捕获评论链接，供 S4 注入评审对象。
-    const planUrlS5 = await postCommentCapture(`【方案编制】方案修订 v${planVersion}${roundRef}`, stripLeadingLabelLine(payload.text), MODELS.plan, got.json);
+    const planUrlS5 = await postCommentCapture(`【方案编制】方案修订 v${planVersion}${roundRef}`, stripLeadingLabelLine(payload.text), planModelIdOf(planModelKey), got.json);
     if (planUrlS5 === "") {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 修订评论发布失败", ["gh issue comment 退出码非 0"], MODELS.plan);
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 修订评论发布失败", ["gh issue comment 退出码非 0"], planModelIdOf(planModelKey));
     }
     latestPlanUrl = planUrlS5;
     const guardAfter = await snapshotCheckout();
@@ -4184,13 +4295,13 @@ while (queue.length > 0) {
       return await stopWithNotice(
         "【情况说明】issue-to-ready 停止：S5 期间检出被改动",
         ["S5 方案修订前后 git status --porcelain 不一致（checkout 只读守卫；编制者应只读）", `差异文件：${diffLinesOf(guardAfter)}`, "程序按只读守卫不回滚，请人工核查"],
-        MODELS.plan,
+        planModelIdOf(planModelKey),
       );
     }
     // P1 必修必再审：修订后回 S4
     queue.unshift("S4");
     const mvBack = await moveToHead();
-    if (!mvBack.ok) return await stopOnMoveFailure(mvBack, MODELS.plan);
+    if (!mvBack.ok) return await stopOnMoveFailure(mvBack, planModelIdOf(planModelKey));
   } else if (step === "S6") {
     phase("gate 流程检查");
     if (steps > STEP_CAP) return await capStop(MODELS.flash);
