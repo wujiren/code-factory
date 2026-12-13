@@ -817,7 +817,7 @@ function parseLines(stdout: string): string[] {
 function forbiddenPathReason(path: string): string {
   const env = /(^|\/)\.env(\.[^/]+)?$/.exec(path);
   if (env !== null) {
-    const suffix = env[1] === undefined ? "" : env[1].slice(1);
+    const suffix = env[2] === undefined ? "" : env[2].slice(1);
     if (suffix === "" || ENV_SUFFIX_ALLOWED.includes(suffix) === false) return ".env 或同类环境文件不得入库";
     return "";
   }
@@ -865,20 +865,18 @@ function commitSubjectProblem(subject: string): string {
   if (/^(feat|fix|docs|test|refactor|chore)(\([^)\s]+\))?: \S.+/.test(subject)) return "";
   return `提交标题不符合 Conventional Commits：${subject}`;
 }
-// bug 的先红后绿：某个提交新增 it.fails( ，其后的提交把它翻回 it（删除 it.fails( ）。
+// bug 的先红后绿：分支历史里新增过 it.fails( ，且到 HEAD 为止新增数等于删除数（修复提交把它翻回 it）。
+// git log 的补丁是「新提交在前」，这里不依赖顺序，只看净增减——仍是启发式：只认得出字面 it.fails( 的增删。
 function bugRedGreenProblems(logPatch: string): string[] {
-  const commits = logPatch.split("@@C@@").slice(1);
-  let redAdd = -1;
-  let redRemove = -1;
-  commits.forEach((c, i) => {
-    for (const line of c.split("\n")) {
-      if (/^\+.*\bit\.fails\(/.test(line) && redAdd === -1) redAdd = i;
-      if (/^-.*\bit\.fails\(/.test(line) && redRemove === -1 && redAdd !== -1 && i > redAdd) redRemove = i;
-    }
-  });
+  let adds = 0;
+  let removes = 0;
+  for (const line of logPatch.split("\n")) {
+    if (/^\+.*\bit\.fails\(/.test(line)) adds += 1;
+    else if (/^-.*\bit\.fails\(/.test(line)) removes += 1;
+  }
   const out: string[] = [];
-  if (redAdd === -1) out.push("没找到新增 it.fails( 的提交——bug 必须先单独提交标 it.fails 的复现测试");
-  if (redAdd !== -1 && redRemove === -1) out.push("复现测试仍标着 it.fails——修复提交应把它翻回 it");
+  if (adds === 0) out.push("没找到新增 it.fails( 的提交——bug 必须先单独提交标 it.fails 的复现测试");
+  else if (removes < adds) out.push("复现测试仍标着 it.fails——修复提交应把它翻回 it");
   return out;
 }
 function templateHeadings(templateText: string): string[] {
@@ -943,9 +941,10 @@ function verdictLineProblems(line: string, p0: number, p1: number): string[] {
   if (m !== null && Number(m[1]) !== p1) out.push(`首行写「P1 ×${m[1]}」但尾块 p1=${p1}`);
   return out;
 }
-// 禁止升格回锅：本轮定 P2 的条目，下轮不得改标 P1 / P0 再提。
+// 禁止升格回锅：本轮定 P2 的条目，下轮不得原 id（或同标题）改标 P1 / P0 再提。带新事实够到锚点的
+// 升格必须换新 id 另起条目（of 里填旧条目 id），所以 of 不参与判定。
 function upgradeViolations(items: Finding[], known: string[]): Finding[] {
-  return items.filter((it) => (it.level === "P0" || it.level === "P1") && (known.includes(normalize(it.title)) || known.includes(it.id) || (it.of !== "" && known.includes(it.of))));
+  return items.filter((it) => (it.level === "P0" || it.level === "P1") && (known.includes(normalize(it.title)) || known.includes(it.id)));
 }
 function findingKey(it: Finding): string[] {
   const keys = [it.id, normalize(it.title)];
