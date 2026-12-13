@@ -37,7 +37,7 @@ args:
 */
 
 // ============================================================================
-// issue-to-ready v0.7 —— 把一个 GitHub issue 按状态机推进到 status:ready
+// issue-to-ready v0.8 —— 把一个 GitHub issue 按状态机推进到 status:ready
 // 设计源：wujiren/essay-common discussion #18（方案与详细配置，10 节）
 //
 // v0.8 增量（跨模型替代 Flash→MiMo，essay-common 讨论 49「D14」拍板评论 20359628 /
@@ -59,7 +59,8 @@ args:
 // - 选账号（入口纯函数 selectModels）：每个用到的「模型 × 档位」按 Start Plan → Individual
 //   Coding Plan 取清单里第一个有的；MiMo 角色只认 MiMo Token Plan，其余提供方（含 Idle
 //   plan / Highspeed card）不是替代账号、永不自动选上。清单缺口入口即停、写明缺什么、不写
-//   issue；清单无 MiMo 时 S3/S5 自动改走 GLM-5.4$max 并留痕（不再二次替代）。
+//   issue（v0.8 起 Flash 缺口默认自动改走 MiMo、不再一律停——见 v0.8 段；GLM 缺口或钉住才停）；
+//   清单无 MiMo 时 S3/S5 自动改走 GLM-5.4$max 并留痕（不再二次替代）。
 // - 三个启动参数：planModel（默认 mimo）、glm54Account、flashAccount（GLM-5.3-Flash 各行）。
 //   账号不传＝按当次清单自动选（Start Plan 优先），显式指定作人工后备，指定的组合不在清单里
 //   照样入口即停。（v0.8 起另有 flashModel，见上。）
@@ -674,7 +675,7 @@ function selectModels(rows: GenModelRow[], opts: SelectModelsOpts): SelectModels
 // 选账号结果落地为两张表：MODELS 只用于评论署名的「模型：」一行；MREF 是 agent() 用的模型
 // 引用表（契约要求 persona.model 是「模型 id 字面量或 model() 产生的 ModelRef」，间接引用
 // 只认 model() 表，patterns.md #13）。两张表由同一次 selectModels 选出，署名不可能与实际
-// 模型对不上。清单缺口在入口即停、不写 issue。
+// 模型对不上。清单缺口按替代规则处置，无路可走才在入口即停、不写 issue（v0.8，见 selectFlashRows）。
 const picked = selectModels(GEN_INVENTORY, {
   plan: planModelKey,
   glm54Acct: explicitAccountOf(args.glm54Account),
@@ -1606,7 +1607,7 @@ async function obtainFields(
       return { fields: f2, body: t1.body !== "" ? t1.body : t2.body, json: JSON.stringify(f2), extracted: false };
     }
   }
-  // 第 3 层：Flash$low 只提取不重判
+  // 第 3 层：Flash$low 只提取不重判（v0.8 替代后为 mimo-v2.6-pro$enabled）
   const extractor = agent(extractorName, { system: EXTRACT_SYSTEM, model: MREF.extract });
   const extRaw = await extractor.ask<string>(
     [
@@ -1690,7 +1691,7 @@ async function obtainMarked(
   );
   const m2 = extractMarked(retryRaw, begin, end);
   if (m2.text.length > 0) return m2;
-  // 第 3 层：Flash$low 原样抄写（只提取不重判）
+  // 第 3 层：Flash$low 原样抄写（只提取不重判；v0.8 替代后为 mimo-v2.6-pro$enabled）
   const extractor = agent(extractorName, { system: MARKER_EXTRACT_SYSTEM, model: MREF.extract });
   const extRaw = await extractor.ask<string>(
     [
@@ -3766,7 +3767,8 @@ while (queue.length > 0) {
     if (!mvS0.ok) return await stopOnMoveFailure(mvS0, MODELS.flash);
   } else if (step === "S1") {
     phase("补全 issue 正文并核对要素");
-    // v0.2（P1-4）：编制员模型按类型分档——task/chore/docs 用 Flash$high（重排既有文本），
+    // v0.2（P1-4）：编制员模型按类型分档——task/chore/docs 用 Flash$high（重排既有文本；
+    // v0.8 起 Flash 缺席或 flashModel=mimo 时为 MiMo 替代），
     // bug/feature 保持 GLM-5.4$high。
     const s1ModelId = bodyWriterModelId(issueType);
     log(`S1 正文编制模型分档：type:${issueType} → ${s1ModelId}`);
