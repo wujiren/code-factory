@@ -18,16 +18,22 @@ node zcode/workflow/issue-to-ready/selftest/gen.mjs
 /Volumes/work/workspace/essay-product/node_modules/.bin/tsc --noEmit --strict --target es2022 \
   --lib es2022 --skipLibCheck .scratch/selftest.check.ts .scratch/selftest.facade.d.ts
 
-# 3. 实跑（由主会话执行；workflow 工具只有主会话可用）：
+# 3. 断言本地实跑（node ≥ 23.6 原生剥类型，不需要 EvalWorkflowSnippet；期望 failed === 0）：
+node zcode/workflow/issue-to-ready/selftest/run.mjs
+
+# 4. EvalWorkflowSnippet 实跑（由主会话执行；workflow 工具只有主会话可用）：
 #    把 .scratch/selftest.snippet.ts 的全文作为 EvalWorkflowSnippet 的 code 参数。
 #    期望 failed === 0（passed 数量随样例增长，不写死；failures 非空时逐条列出未过的断言）。
+
+# 另：生成器 gen-models.mjs 的自测（清单解析 / 区块生成 / 字面量只写清单内组合，纯 node）：
+node zcode/workflow/issue-to-ready/selftest/gen-test.mjs
 ```
 
-`.scratch/` 已被 git 忽略，生成物不入库；脚本本体与样例（`gen.mjs` / `cases.ts`）入库。
+`.scratch/` 已被 git 忽略，生成物不入库；脚本本体与样例（`gen.mjs` / `cases.ts` / `run.mjs` / `gen-test.mjs`）入库。
 
 ## 覆盖哪些函数
 
-`gen.mjs` 里的 `NAMES` 名单（接口 / 常量 / 纯函数）。名单与样例的对应关系，17 组（v0.6 增量起）：
+`gen.mjs` 里的 `NAMES` 名单（接口 / 常量 / 纯函数）。名单与样例的对应关系，18 组（v0.7 起）：
 
 | 组 | 函数 | 样例要点 |
 | --- | --- | --- |
@@ -47,7 +53,8 @@ node zcode/workflow/issue-to-ready/selftest/gen.mjs
 | 14 | `MoveStatusResult`、`encodeLabelPath`、`addLabelArgv`、`issueLabelsArgv`、`removeLabelArgv`、`parseLabelNames`、`statusLabelsOf`、`finalStatusCheck`、`shouldRemoveOldLabel`、`removedLabelAbsent`、`realStatusLabel` | **事故样例**（v0.5 调度方热修，2026-12-10 标签迁移非原子——gh 2.106 `UpdateIssue` 把加/摘标签并发成两个 GraphQL mutation，#148/#130 一度没有任何 status 标签）：REST 路径与参数构造（POST 表单值不编码、DELETE 路径段 `status:proposal` → `status%3Aproposal`、空格也编码；读回走 issue 本体 `--jq '.labels[].name'` 不漏页）；「加成功才摘」决策（from 空 / from＝to 不摘）；摘标签 404 按已摘掉（422 不豁免）；终检「恰好一个 status:* 且为目标才算成功」——新旧并存（事故形态）、零个、目标不符都不算；入口多 status 标签全数列出；「当前停在」只按读回结果说话（读不回明说、恰一个取它、多个点名、零个明说） |
 | 15 | `decisionComments`、`decisionStaleAgainstReview`、`decisionCheckPlain`、`DecisionPlain`、`decisionsConsistent`、`decisionCheckRetryAsk`、`queueShapeAfterS2Return`、`queueShapeAfterRevise`、`buildQueue`、`moveRemedyCommands`、`LEAD_REVIEWER_SYSTEM`、`FRESH_REVIEWER_SYSTEM`、`REVISE_FRESH_AGENT` | **v0.6 样例**（第 5 次尝试独立检查 P1-1/P1-2/P2-1/P2-3/P2-4 + 成本改法）。时序守卫（#120 反事实链路）：拍板晚于最新评审 → 回 S4；评审晚于拍板放行；没有拍板不触发；有拍板无评审必触发；取最新一条拍板判定。`decisionsChecked` 三方自洽：无拍板记录↔「无拍板记录」行+true、一致↔true、冲突↔false 且必须进 P0 计数（§5 方案侧 P0）、缺行不过；明文行抽取四种形态；重问写明规则并禁回显。队列形态（回归样例）：S2 退回后 `[S1,S2,S3,S4,S6]`（v0.5 丢 S2 的 `[S1,S3,S4,S6]` 不得复现）、`proposal-revising` 入口 `[S5,S6]` 与 S5 完成后 `unshift("S4")` 叠加恰好一个 S4（#130 双 S4 白跑约 840 万 token 的案子）、运行内 S4→S5→S4 循环形态不变。迁移补救命令按读回标签三形态（并存逐个 DELETE 多余、零标签 POST 目标、读不回先 GET 核对）。评审 SYSTEM 写明「P0/P1 必核、其余抽查至多 5 处」（P2-4）；`REVISE_FRESH_AGENT` 默认开启（成本改法 2）。**串联样例**（v0.6 热修，2026-12-12 事故 essay_to_video #64）：抽取函数的返回值直接喂判定函数——此前单项样例把不带方括号的「无拍板记录」直接喂给判定函数，入参与比较值写法一致所以全绿；而抽取值带方括号，连起来永不相等，issue 上没有拍板记录时合规评审被判不自洽、重问仍不过而停机。6 条：#64 评审正文形态过、无拍板记录行 + false 不过、无拍板记录行但 issue 上有拍板记录不过、「一致」+ true 过、「冲突」+ false + 进 P0 计数过、缺行不过。明文值类型 `DecisionPlain` 由抽取与判定共用，样例里写错写法过不了 snippet 的 tsc |
 | 16 | `SpilloverItem`、`IssueListHit`、`SPILLOVER_CAP`、`parseSpillover`、`spilloverProblems`、`spilloverRetryAsk`、`spilloverDedupHit`、`spilloverLabelsFor`、`labelListArgv`、`issueSearchArgv`、`spilloverCreateArgv`、`parseIssueList`、`issueUrlOfOutput` | **v0.6 样例**（essay-common#26 缺口 2）。合法声明零问题（拍板原话逐字、回链/出处/边界齐、占位符在案）；三种必须拒：`decisionCommentId` 找不到、首行不是【拍板记录】、原话逐字对不上；正文缺原话/回链/出处/边界逐项点名；缺 `{{spill:N}}` 占位符要拒；超上限 2 要拒；type 只允许 bug/feature。参数构造（命令名 gh 字面量）：`gh issue create` / `gh issue list --search` / `gh label list`；标签可用性（缺就不带并记 missing、清单读不到全列 missing）；标题去重判定（相同/互相包含且长度 ≥8 命中，短标题包含防误伤，空标题不命中）；gh 输出解析（issue list JSON、create stdout 链接、无链接空串） |
-| 17 | `PlanModelKey`、`Glm54Key`、`PLAN_MODEL_VALUES`、`GLM54_VALUES`、`MODELS`、`planModelArgCheck`、`planModelKeyOf`、`glm54ArgCheck`、`glm54KeyOf`、`planModelIdFor`、`composeModelIdFor` | **v0.6 增量样例**（essay-common 讨论 44「D12」，48 条）。两个参数的取值与默认：`planModel` 不传 / 空串 / null → `mimo`，`glm54Account` 不传 / 空串 / null → `start`；大小写变体（`GLM`、`START`）、带空白、模型或账号全名（`mimo-v2.6-pro`、`bigmodel-start-plan`）、串用另一参数的值（`glm54Account=glm`）、数字、数组都必须拒（不静默回落——回落会让运行记录标错模型），报错点名收到的值与合法值；两张取值表各自只有两个值且表内值全合法。署名 id：默认组合的方案编制＝MiMo、要素核对／评审＝Start Plan 的 `GLM-5.4$high`；`planModel=mimo` 时与账号无关；`planModel=glm` 随账号取 `$max`；各档 id 与 `MODELS` 表同源、方案编制的三种 id 互不相同、`$max` 与 `$high` 不混；同档换账号只差前缀，两个账号是不同的 provider；GLM-5.3-Flash 两行不被带动。`MREF` 表含 `model()` 调用、不进 snippet——模型引用与署名同键靠脚本结构保证（不带 For 后缀的包装与带 For 的纯函数读同一对键），由整脚本 tsc 与审读覆盖 |
+| 17 | `PlanModelKey`、`AccountKey`、`PLAN_MODEL_VALUES`、`ACCOUNT_VALUES`、`planModelArgCheck`、`planModelKeyOf`、`accountArgCheck`、`explicitAccountOf` | **参数样例**（essay-common 讨论 44「D12」＋讨论 49「D14」/ code-factory#13）。`planModel` 不传 / 空串 / null → `mimo`；账号参数（`glm54Account` / `flashAccount` 共用校验）不传 / 空串 / null → 显式 `null`（按当次清单自动选）；大小写变体、带空白、模型或账号全名、串用另一参数的值（`glm`）、数字、数组都必须拒（不静默回落——回落会让运行记录标错模型），报错点名收到的值与合法值；两张取值表各两个值且表内值全合法，过检的值 `explicitAccountOf` 原样返回 |
+| 18 | `GenModelRow`、`ModelRole`、`ROLE_SPECS`、`AccountKind`、`ACCOUNT_PRIORITY`、`accountKindOf`、`chosenId`、`accountLabelOf`、`AccountPick`、`selectAccountFor`、`ChosenModel`、`ResolvedSelection`、`SelectModelsOpts`、`SelectModelsResult`、`chosenOf`、`selectModels` | **清单驱动选账号样例**（code-factory#13，约 60 条；生成器侧另有 gen-test.mjs 29 条）。① 2026-12-13 清单（issue #13 十行清单）下默认选型与 `main@c3fdc13` 默认行为逐项一致：方案编制＝MiMo、要素核对／评审＝Start Plan `GLM-5.4$high`、Flash 各行＝Individual Coding Plan、`planModel=glm` 随 `glm54Account`；② Start Plan 有 Flash 自动切过去、提取同走（验收 2）；③ 缺 Flash 入口即停、问题点名 `$high`/`$low`（验收 3）；④ 缺 MiMo 改走 `GLM-5.4$max` 且 kind 翻 `glm`、notes 留痕（待拍板 1 推定）；⑤ 显式账号不在清单里照样停并点名「不在清单里」；Idle / Highspeed 只配到 Flash 时报「不是替代账号」；disabled 行不可选（缺口写明 disabled）；有模型无 `$max` 档报「没有 max 档」；空清单指路 gen-models.mjs；账号分类与优先序（Start → Coding → MiMo → 其余）；other 账号是兜底候选。`GEN_REFS` 含 `model()` 调用、不进 snippet——署名与模型引用同源由「同一次 `selectModels` 结果建两张表」的脚本结构保证，整脚本 tsc 与审读覆盖 |
 
 ## 怎么加样例
 
