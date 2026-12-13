@@ -21,25 +21,42 @@ args:
   planModel:
     type: string
     required: false
-    description: 方案编制（S3）与方案修订（S5）用的模型。mimo 等于 xiaomi-mimo-token-plan/mimo-v2.6-pro$enabled，是默认；glm 等于 GLM-5.4$max（走哪个账号见 glm54Account）。只认这两个值且区分大小写，其余值入口即停、不写 issue；不传或传空串按 mimo。
+    description: 方案编制（S3）与方案修订（S5）用的模型。mimo 等于 mimo-v2.6-pro$enabled，是默认；glm 等于 GLM-5.4$max（走哪个账号见 glm54Account）。只认这两个值且区分大小写，其余值入口即停、不写 issue；不传或传空串按 mimo。当次模型清单里没有 MiMo 时，入口自动改走 GLM-5.4$max 并在日志写明（不再二次替代，GLM-5.4$max 也没有就入口即停）。
   glm54Account:
     type: string
     required: false
-    description: GLM-5.4 走哪个账号。作用于要素核对、方案评审、bug/feature 的正文编制，以及 planModel 为 glm 时的方案编制与修订。start 等于 Start Plan，是默认；coding 等于 Individual Coding Plan。只认这两个值且区分大小写，其余值入口即停、不写 issue；不传或传空串按 start。GLM-5.3-Flash 的各环节不在本参数范围内（Start Plan 没有这个模型）。
+    description: GLM-5.4 走哪个账号。作用于要素核对、方案评审、bug/feature 的正文编制，以及 planModel 为 glm 时的方案编制与修订。start 等于 Start Plan；coding 等于 Individual Coding Plan。只认这两个值且区分大小写，其余值入口即停、不写 issue；不传或传空串按当次模型清单自动选（Start Plan 优先，其次 Individual Coding Plan）。显式指定的组合不在清单里，照样入口即停。作人工后备：停跑后换账号重启用。
+  flashAccount:
+    type: string
+    required: false
+    description: GLM-5.3-Flash 各行走哪个账号。作用于 S0 意图整理与核对、task/chore/docs 的正文编制、S2 复现、S6 gate 与 verdict 降级提取。start 等于 Start Plan；coding 等于 Individual Coding Plan。只认这两个值且区分大小写，其余值入口即停、不写 issue；不传或传空串按当次模型清单自动选（Start Plan 优先，其次 Individual Coding Plan）。显式指定的组合不在清单里，照样入口即停。作人工后备：停跑后换账号重启用。
 */
 
 // ============================================================================
-// issue-to-ready v0.6 —— 把一个 GitHub issue 按状态机推进到 status:ready
+// issue-to-ready v0.7 —— 把一个 GitHub issue 按状态机推进到 status:ready
 // 设计源：wujiren/essay-common discussion #18（方案与详细配置，10 节）
 //
+// v0.7 增量（模型表按当次清单生成，essay-common 讨论 49「D14」/ code-factory#13）：
+// - 模型字面量不再写死：gen-models.mjs 按当次 ListModels 清单生成脚本副本的模型表区块
+//   （只写清单里存在的「账号 × 模型」组合——写全候选反而启动即拒）；启动固定三步：ListModels
+//   取清单 → 生成器产出副本 → 以 path 启动副本。
+// - 选账号（入口纯函数 selectModels）：每个用到的「模型 × 档位」按 Start Plan → Individual
+//   Coding Plan 取清单里第一个有的；MiMo 角色只认 MiMo Token Plan，其余提供方（含 Idle
+//   plan / Highspeed card）不是替代账号、永不自动选上。清单缺口入口即停、写明缺什么、不写
+//   issue；清单无 MiMo 时 S3/S5 自动改走 GLM-5.4$max 并留痕（不再二次替代）。
+// - 三个启动参数：planModel（默认 mimo）、glm54Account、flashAccount（GLM-5.3-Flash 各行）。
+//   账号不传＝按当次清单自动选（Start Plan 优先），显式指定作人工后备，指定的组合不在清单里
+//   照样入口即停。
+//
 // v0.6 增量（模型分配，essay-common 讨论 44「D12」；默认值由维护者 2026-12-12 定）：
-// - S3 方案编制与 S5 方案修订默认改用 MiMo（xiaomi-mimo-token-plan/mimo-v2.6-pro$enabled）。
-//   评审位的错没有下游兜底，所以未经验证的模型放在「错了有人接」的编制位；评审位本身不动。
-//   参数 planModel 可切回 glm（GLM-5.4$max）。
+// - S3 方案编制与 S5 方案修订默认改用 MiMo（mimo-v2.6-pro$enabled）。评审位的错没有下游
+//   兜底，所以未经验证的模型放在「错了有人接」的编制位；评审位本身不动。参数 planModel
+//   可切回 glm（GLM-5.4$max）。
 // - GLM-5.4 的各处（要素核对、方案评审、bug/feature 的正文编制，以及 planModel 为 glm 时的
-//   方案编制与修订）默认改走 Start Plan 账号；参数 glm54Account 可切回 coding（Individual
-//   Coding Plan）。GLM-5.3-Flash 各环节不动（Start Plan 没有这个模型）。
-// - 两个参数都只认约定的取值（区分大小写），其余值入口即停——不静默回落，回落会让运行记录
+//   方案编制与修订）在 v0.6 默认固定走 Start Plan 账号、参数 glm54Account 可切回 coding
+//   （Individual Coding Plan）；GLM-5.3-Flash 各环节 v0.6 固定 Individual Coding Plan——
+//   v0.7 起两者都按当次清单自动选（Start Plan 优先），glm54Account / flashAccount 变显式后备。
+// - 参数都只认约定的取值（区分大小写），其余值入口即停——不静默回落，回落会让运行记录
 //   标错模型。模型引用与评论署名由同一处选出，署名不可能与实际模型对不上。
 // - 正文编制不换模型：要素核对只查齐备性，转办 task 更是没有方案评审（讨论 44 评审意见 P1-1）。
 //
@@ -286,8 +303,17 @@ if (issueNum <= 0) {
 }
 const issueRef = String(issueNum);
 
-// 模型分配的两个参数（essay-common 讨论 44「D12」）：方案编制/修订用哪个模型、GLM-5.4 走哪个
-// 账号。都只认约定的取值；非法值入口即停——不静默回落到默认，回落会让运行记录标错模型。
+// 模型分配的三个参数（essay-common 讨论 44「D12」常态分配 + 讨论 49「D14」/ code-factory#13
+// 清单驱动选账号）：方案编制/修订用哪个模型、GLM-5.4 与 GLM-5.3-Flash 各走哪个账号。都只认
+// 约定的取值；非法值入口即停——不静默回落到默认，回落会让运行记录标错模型。账号不传时按当次
+// 模型清单自动选（Start Plan 优先）；模型清单本身的缺口在下面 selectModels 处理，同样入口即停、
+// 不写 issue。
+// 三个取值常量必须在下面的校验调用之前初始化（校验函数读它们；函数声明提升但 const 有暂时性
+// 死区——2026-12-13 评审 P0-1：显式传参即 ReferenceError 崩溃）。selftest/gen-test.mjs 有结构
+// 断言盯这个顺序。
+const PLAN_MODEL_VALUES: string[] = ["mimo", "glm"];
+const ACCOUNT_VALUES: string[] = ["start", "coding"];
+const ACCOUNT_PRIORITY: string[] = ["start", "coding", "mimo"];
 const planModelProblem = planModelArgCheck(args.planModel);
 if (planModelProblem !== "") {
   return {
@@ -301,7 +327,7 @@ if (planModelProblem !== "") {
   };
 }
 const planModelKey = planModelKeyOf(args.planModel);
-const glm54Problem = glm54ArgCheck(args.glm54Account);
+const glm54Problem = accountArgCheck(args.glm54Account);
 if (glm54Problem !== "") {
   return {
     conclusion: `参数不合法：glm54Account ${glm54Problem}。`,
@@ -313,7 +339,18 @@ if (glm54Problem !== "") {
     notCovered: [],
   };
 }
-const glm54Key = glm54KeyOf(args.glm54Account);
+const flashProblem = accountArgCheck(args.flashAccount);
+if (flashProblem !== "") {
+  return {
+    conclusion: `参数不合法：flashAccount ${flashProblem}。`,
+    issue: -1,
+    repo,
+    stopped: true,
+    reason: `args.flashAccount 不合法：${String(args.flashAccount)}（只认 start / coding，区分大小写）`,
+    verified: [],
+    notCovered: [],
+  };
+}
 
 const checkoutArg = args.checkout;
 const checkout = typeof checkoutArg === "string" && checkoutArg.trim() !== "" ? checkoutArg.trim() : "";
@@ -336,40 +373,64 @@ const OLD_LABELS: string[] = ["needs-info", "needs-decision"];
 // 缺失）时直达 blocked（§4.1 S11），不再经 proposal-review 空转一轮 S4+S6。
 const GATE_TARGETS: string[] = ["clarifying", "reproducing", "proposal", "proposal-review", "blocked"];
 
-// MODELS 是模型 id 字符串表：只用于评论署名的「模型：」一行。
-// GLM-5.4 按账号分键（Start Plan / Individual Coding Plan）。
-const MODELS = {
-  mimo: "xiaomi-mimo-token-plan/mimo-v2.6-pro$enabled",
-  glmStart: "account:bigmodel-start-plan/GLM-5.4$max",
-  glmCoding: "account:bigmodel-individual-coding-plan/GLM-5.4$max",
-  composeStart: "account:bigmodel-start-plan/GLM-5.4$high",
-  composeCoding: "account:bigmodel-individual-coding-plan/GLM-5.4$high",
-  flash: "account:bigmodel-individual-coding-plan/GLM-5.3-Flash$high",
-  extract: "account:bigmodel-individual-coding-plan/GLM-5.3-Flash$low",
+// ────────────────── 模型：当次清单（生成块）+ 选账号纯函数 + 运行期解析 ──────────────────
+// 模型字面量只存在于下方 generated-models 区块，由 gen-models.mjs 按当次 ListModels 清单写入；
+// 清单里没有的「账号 × 模型」组合不写——zcode 启动校验只认清单内的模型字面量，把候选组合全
+// 写进脚本反而启动即拒（essay-common 讨论 49「D14」/ code-factory#13 实测）。启动固定三步：
+// ListModels 取清单 → gen-models.mjs 产出脚本副本 → 以 path 启动；不要直接启动本仓模板。
+
+// <generated-models v="1">
+// 由 zcode/workflow/issue-to-ready/gen-models.mjs 按当次 ListModels 清单生成——手改无效，重新生成即覆盖。
+const GEN_INVENTORY: GenModelRow[] = [];
+const GEN_REFS: Record<ModelRole, Record<string, ModelRef | undefined>> = {
+  planMimo: {},
+  planGlm: {},
+  compose: {},
+  flash: {},
+  extract: {},
 };
-// MREF 是 agent() 用的模型引用表。契约要求 persona.model 是「模型 id 字面量或 model()
-// 产生的 ModelRef」，间接引用只认 model() 表（patterns.md #13）；两张表的 id 必须同步。
-const MREF = {
-  mimo: model("xiaomi-mimo-token-plan/mimo-v2.6-pro$enabled"),
-  glmStart: model("account:bigmodel-start-plan/GLM-5.4$max"),
-  glmCoding: model("account:bigmodel-individual-coding-plan/GLM-5.4$max"),
-  composeStart: model("account:bigmodel-start-plan/GLM-5.4$high"),
-  composeCoding: model("account:bigmodel-individual-coding-plan/GLM-5.4$high"),
-  flash: model("account:bigmodel-individual-coding-plan/GLM-5.3-Flash$high"),
-  extract: model("account:bigmodel-individual-coding-plan/GLM-5.3-Flash$low"),
+// </generated-models>
+
+// GenModelRow＝ListModels 清单行的解析形态；disabledReason 非空即该行在清单里标了 disabled
+// （不可用），选账号与字面量生成都不用它。
+interface GenModelRow {
+  providerId: string;
+  modelId: string;
+  providerLabel: string;
+  levels: string[];
+  disabledReason: string;
+}
+// 工作流用到的模型 × 档位（gen-models.mjs 从 ROLE_SPECS 读这份清单来决定写入哪些组合——
+// 保持一行一个条目、字段顺序固定：modelId、level、purpose）。MiMo 的档位枚举是
+// enabled/disabled（推理开关），不是 GLM 的 low/high/max，两者不可比。
+type ModelRole = "planMimo" | "planGlm" | "compose" | "flash" | "extract";
+const ROLE_SPECS: Record<ModelRole, { modelId: string; level: string; purpose: string }> = {
+  planMimo: { modelId: "mimo-v2.6-pro", level: "enabled", purpose: "S3 方案编制 / S5 方案修订（默认）" },
+  planGlm: { modelId: "GLM-5.4", level: "max", purpose: "S3/S5（planModel=glm，或清单无 MiMo 时的替代）" },
+  compose: { modelId: "GLM-5.4", level: "high", purpose: "S1 要素核对 / S4 评审 / bug·feature 正文编制" },
+  flash: { modelId: "GLM-5.3-Flash", level: "high", purpose: "S0 / task·chore·docs 正文编制 / S2 复现 / S6 gate" },
+  extract: { modelId: "GLM-5.3-Flash", level: "low", purpose: "verdict 降级提取" },
 };
 
-// 模型分配（essay-common 讨论 44「D12」）。带 For 后缀的是纯函数（进自测）；不带的是脚本里
-// 实际调用的包装，读入口算好的键。模型引用与评论署名的 id 总是由同一对键选出，署名不可能
-// 与实际模型对不上。
-// - 方案编制（S3）与方案修订（S5）：按 planModelKeyOf 选——mimo（默认）或 glm（账号随键）。
-//   MiMo 的档位枚举是 enabled/disabled（推理开关），不是 GLM 的 low/high/max，两者不可比。
-// - GLM-5.4$high（要素核对、方案评审、bug/feature 的正文编制）：composeRef / composeModelId，
-//   账号默认 Start Plan。要素核对与方案评审是裁决位（错了没有下游兜底），模型不换，只换账号。
+// 模型分配（essay-common 讨论 44「D12」常态分配 ＋ 讨论 49「D14」/ code-factory#13 清单驱动
+// 选账号）。选账号规则全在 selectModels 等纯函数（进自测）：对每个「模型 × 档位」按账号优先
+// 序取清单里第一个有的（Start Plan → Individual Coding Plan；MiMo 角色只认 MiMo Token Plan；
+// 其余提供方包括 Idle plan / Highspeed card 一律不是替代账号、永不选——换提供方是用户的决定）；
+// 显式账号参数（glm54Account / flashAccount）是人工后备，指定的组合不在清单里照样入口即停。
+// 清单里没有 MiMo 时 S3/S5 改走 GLM-5.4$max（讨论 49 待拍板第 1 条已拍板走 GLM-5.4；不再二次替代）。
+// - 方案编制（S3）与方案修订（S5）：planModel=mimo（默认）或 glm。要素核对与方案评审是裁决
+//   位（错了没有下游兜底），模型不换，只换账号。
+// 可自动选的账号按角色收紧（2026-12-13 评审 P1-2）：GLM/Flash 各行只认 Start Plan 与
+// Individual Coding Plan；MiMo 角色只认 MiMo Token Plan。没点名的提供方不会被自动选上。
+const ROLE_ALLOWED_KINDS: Record<ModelRole, AccountKind[]> = {
+  planMimo: ["mimo"],
+  planGlm: ["start", "coding"],
+  compose: ["start", "coding"],
+  flash: ["start", "coding"],
+  extract: ["start", "coding"],
+};
 type PlanModelKey = "mimo" | "glm";
-type Glm54Key = "start" | "coding";
-const PLAN_MODEL_VALUES: string[] = ["mimo", "glm"];
-const GLM54_VALUES: string[] = ["start", "coding"];
+type AccountKey = "start" | "coding";
 function planModelArgCheck(raw: unknown): string {
   if (raw === undefined || raw === null || raw === "") return "";
   if (typeof raw !== "string") return "需要是字符串（mimo 或 glm）";
@@ -379,49 +440,211 @@ function planModelArgCheck(raw: unknown): string {
 function planModelKeyOf(raw: unknown): PlanModelKey {
   return raw === "glm" ? "glm" : "mimo";
 }
-function glm54ArgCheck(raw: unknown): string {
+function accountArgCheck(raw: unknown): string {
   if (raw === undefined || raw === null || raw === "") return "";
   if (typeof raw !== "string") return "需要是字符串（start 或 coding）";
-  if (GLM54_VALUES.includes(raw)) return "";
+  if (ACCOUNT_VALUES.includes(raw)) return "";
   return `不认识「${raw}」（只认 start / coding，区分大小写）`;
 }
-function glm54KeyOf(raw: unknown): Glm54Key {
+// 显式账号（null＝按当次清单自动选）。只在 accountArgCheck 通过后调用。
+function explicitAccountOf(raw: unknown): AccountKey | null {
+  if (raw === undefined || raw === null || raw === "") return null;
   return raw === "coding" ? "coding" : "start";
 }
-function planModelIdFor(key: PlanModelKey, acct: Glm54Key): string {
-  return key === "mimo" ? MODELS.mimo : acct === "start" ? MODELS.glmStart : MODELS.glmCoding;
+type AccountKind = "start" | "coding" | "mimo" | "other" | "excluded";
+function accountKindOf(row: GenModelRow): AccountKind {
+  const hay = `${row.providerId} ${row.providerLabel}`;
+  if (/idle|highspeed/i.test(hay)) return "excluded";
+  if (row.providerId === "account:bigmodel-start-plan" || /start plan/i.test(row.providerLabel)) return "start";
+  if (row.providerId === "account:bigmodel-individual-coding-plan" || /individual coding plan/i.test(row.providerLabel)) return "coding";
+  if (row.providerId === "xiaomi-mimo-token-plan" || /mimo/i.test(row.providerLabel)) return "mimo";
+  return "other";
 }
-function composeModelIdFor(acct: Glm54Key): string {
-  return acct === "start" ? MODELS.composeStart : MODELS.composeCoding;
+function chosenId(row: GenModelRow, role: ModelRole): string {
+  return `${row.providerId}/${row.modelId}$${ROLE_SPECS[role].level}`;
 }
-function planModelRefOf(key: PlanModelKey): ModelRef {
-  return key === "mimo" ? MREF.mimo : glm54Key === "start" ? MREF.glmStart : MREF.glmCoding;
+function accountLabelOf(row: GenModelRow): string {
+  return row.providerLabel === "" ? row.providerId : row.providerLabel;
 }
-function planModelIdOf(key: PlanModelKey): string {
-  return planModelIdFor(key, glm54Key);
+type AccountPick = { ok: true; row: GenModelRow } | { ok: false; problem: string };
+function selectAccountFor(role: ModelRole, rows: GenModelRow[], explicit: AccountKey | null): AccountPick {
+  const spec = ROLE_SPECS[role];
+  const what = `${spec.modelId}$${spec.level}（${spec.purpose}）`;
+  const allowed = ROLE_ALLOWED_KINDS[role];
+  const matching = rows.filter((r) => r.modelId === spec.modelId && r.levels.includes(spec.level));
+  const usable = matching.filter((r) => r.disabledReason === "");
+  const candidates = usable.filter((r) => allowed.includes(accountKindOf(r)));
+  const levelGap = rows.some((r) => r.modelId === spec.modelId && !r.levels.includes(spec.level));
+  const gapNote = levelGap ? `（清单里有 ${spec.modelId}，但没有 ${spec.level} 档）` : "";
+  const allowedNote = role === "planMimo" ? "只认 MiMo Token Plan" : "只认 Start Plan / Individual Coding Plan";
+  if (explicit !== null) {
+    const hit = candidates.find((r) => accountKindOf(r) === explicit);
+    if (hit !== undefined) return { ok: true, row: hit };
+    if (matching.length === 0) return { ok: false, problem: `${what}：清单里没有账号提供它${gapNote}` };
+    if (usable.length === 0) return { ok: false, problem: `${what}：清单里只有 disabled 的行，不可用` };
+    return {
+      ok: false,
+      problem: `${what}：显式指定的账号（${explicit === "start" ? "Start Plan" : "Individual Coding Plan"}）在清单里没有它（显式指定的组合不在清单里，入口即停）`,
+    };
+  }
+  if (candidates.length === 0) {
+    if (matching.length === 0) return { ok: false, problem: `${what}：清单里没有账号提供它${gapNote}` };
+    if (usable.length === 0) return { ok: false, problem: `${what}：清单里只有 disabled 的行，不可用` };
+    const only = usable.map(accountLabelOf);
+    return { ok: false, problem: `${what}：只有 ${only.join("、")} 提供，它们不是替代账号（本工作流${allowedNote}）` };
+  }
+  const sorted = [...candidates].sort((a, b) => ACCOUNT_PRIORITY.indexOf(accountKindOf(a)) - ACCOUNT_PRIORITY.indexOf(accountKindOf(b)));
+  return { ok: true, row: sorted[0] };
 }
-function composeRef(): ModelRef {
-  return glm54Key === "start" ? MREF.composeStart : MREF.composeCoding;
+interface ChosenModel {
+  role: ModelRole;
+  providerId: string;
+  modelId: string;
+  level: string;
+  id: string;
+}
+interface ResolvedSelection {
+  plan: ChosenModel & { kind: PlanModelKey };
+  compose: ChosenModel;
+  flash: ChosenModel;
+  extract: ChosenModel;
+  notes: string[];
+}
+interface SelectModelsOpts {
+  plan: PlanModelKey;
+  glm54Acct: AccountKey | null;
+  flashAcct: AccountKey | null;
+}
+type SelectModelsResult = { ok: true; sel: ResolvedSelection } | { ok: false; problems: string[] };
+function chosenOf(row: GenModelRow, role: ModelRole): ChosenModel {
+  return {
+    role,
+    providerId: row.providerId,
+    modelId: row.modelId,
+    level: ROLE_SPECS[role].level,
+    id: chosenId(row, role),
+  };
+}
+function selectModels(rows: GenModelRow[], opts: SelectModelsOpts): SelectModelsResult {
+  if (rows.length === 0) {
+    return {
+      ok: false,
+      problems: ["本脚本副本未嵌入模型清单——按 README「怎么运行」先用 gen-models.mjs 生成后再以 path 启动"],
+    };
+  }
+  const problems: string[] = [];
+  const notes: string[] = [];
+  const compose = selectAccountFor("compose", rows, opts.glm54Acct);
+  const flash = selectAccountFor("flash", rows, opts.flashAcct);
+  const extract = selectAccountFor("extract", rows, opts.flashAcct);
+  const planGlm = selectAccountFor("planGlm", rows, opts.glm54Acct);
+  let planRow: GenModelRow | null = null;
+  let planKind: PlanModelKey = "mimo";
+  if (opts.plan === "glm") {
+    if (planGlm.ok) {
+      planRow = planGlm.row;
+      planKind = "glm";
+    } else {
+      problems.push(planGlm.problem);
+    }
+  } else {
+    const planMimo = selectAccountFor("planMimo", rows, null);
+    if (planMimo.ok) {
+      planRow = planMimo.row;
+      planKind = "mimo";
+    } else if (planGlm.ok) {
+      planRow = planGlm.row;
+      planKind = "glm";
+      notes.push(`清单里没有可用的 mimo-v2.6-pro$enabled，S3/S5 改走 ${chosenId(planGlm.row, "planGlm")}`);
+    } else {
+      problems.push(`S3 方案编制 / S5 方案修订：清单里既没有 mimo-v2.6-pro$enabled，也没有 GLM-5.4$max（${planMimo.problem}；${planGlm.problem}）`);
+    }
+  }
+  if (!compose.ok) problems.push(compose.problem);
+  if (!flash.ok) problems.push(flash.problem);
+  if (!extract.ok) problems.push(extract.problem);
+  if (problems.length > 0 || planRow === null || !compose.ok || !flash.ok || !extract.ok) {
+    return { ok: false, problems };
+  }
+  return {
+    ok: true,
+    sel: {
+      plan: { ...chosenOf(planRow, planKind === "mimo" ? "planMimo" : "planGlm"), kind: planKind },
+      compose: chosenOf(compose.row, "compose"),
+      flash: chosenOf(flash.row, "flash"),
+      extract: chosenOf(extract.row, "extract"),
+      notes,
+    },
+  };
+}
+
+// 选账号结果落地为两张表：MODELS 只用于评论署名的「模型：」一行；MREF 是 agent() 用的模型
+// 引用表（契约要求 persona.model 是「模型 id 字面量或 model() 产生的 ModelRef」，间接引用
+// 只认 model() 表，patterns.md #13）。两张表由同一次 selectModels 选出，署名不可能与实际
+// 模型对不上。清单缺口在入口即停、不写 issue。
+const picked = selectModels(GEN_INVENTORY, {
+  plan: planModelKey,
+  glm54Acct: explicitAccountOf(args.glm54Account),
+  flashAcct: explicitAccountOf(args.flashAccount),
+});
+if (!picked.ok) {
+  return {
+    conclusion: `模型清单不满足本次运行，入口即停：${picked.problems.join("；")}`,
+    issue: -1,
+    repo,
+    stopped: true,
+    reason: picked.problems.join("；"),
+    verified: [],
+    notCovered: [],
+  };
+}
+const SEL = picked.sel;
+// 选型结果 → 两张表的接线（进自测）：genRefOf 从生成表取模型引用（缺键即抛，入口检查保证
+// 走不到）；signatureIdsOf 是署名表，与选型结果同源——署名不可能与实际模型对不上。
+function genRefOf<T>(table: Record<ModelRole, Record<string, T | undefined>>, role: ModelRole, id: string): T {
+  const r = table[role][id];
+  if (r === undefined) throw new Error(`generated-models 缺 ${role} / ${id}`);
+  return r;
+}
+function signatureIdsOf(sel: ResolvedSelection): { plan: string; compose: string; flash: string; extract: string } {
+  return { plan: sel.plan.id, compose: sel.compose.id, flash: sel.flash.id, extract: sel.extract.id };
+}
+const MODELS = signatureIdsOf(SEL);
+const MREF = {
+  plan: genRefOf(GEN_REFS, SEL.plan.role, SEL.plan.id),
+  compose: genRefOf(GEN_REFS, "compose", SEL.compose.id),
+  flash: genRefOf(GEN_REFS, "flash", SEL.flash.id),
+  extract: genRefOf(GEN_REFS, "extract", SEL.extract.id),
+};
+
+// 不带 For 后缀的是脚本里实际调用的包装，读上面解析好的两张表。
+function planModelIdOf(): string {
+  return MODELS.plan;
+}
+function planModelRefOf(): ModelRef {
+  return MREF.plan;
 }
 function composeModelId(): string {
-  return composeModelIdFor(glm54Key);
+  return MODELS.compose;
 }
-log(`方案编制/修订模型：planModel=${planModelKey} → ${planModelIdOf(planModelKey)}`);
-log(`GLM-5.4 账号：glm54Account=${glm54Key} → 要素核对/评审用 ${composeModelId()}`);
-
-// v0.2（P1-4）：正文编制员按 issue 类型分档——task/chore/docs 的正文编制本质是把既有
-// 文本重新编排，用 GLM-5.3-Flash$high；bug/feature 用 GLM-5.4$high（独立检查 P1-4；账号随
-// glm54Account）。两张模型表（MODELS / MREF）取同一键，id 自动同步；契约允许在运行时于
-// ModelRef 间选择。
+function composeRef(): ModelRef {
+  return MREF.compose;
+}
+// v0.2（P1-4）：正文编制员按 issue 类型分档——task/chore/docs 的正文编制本质是把既有文本
+// 重新编排，用 GLM-5.3-Flash$high；bug/feature 用 GLM-5.4$high（独立检查 P1-4）。
 function isLightComposeType(issueType: string): boolean {
   return issueType === "task" || issueType === "chore" || issueType === "docs";
 }
 function bodyWriterRef(issueType: string): ModelRef {
-  return isLightComposeType(issueType) ? MREF.flash : composeRef();
+  return isLightComposeType(issueType) ? MREF.flash : MREF.compose;
 }
 function bodyWriterModelId(issueType: string): string {
-  return isLightComposeType(issueType) ? MODELS.flash : composeModelId();
+  return isLightComposeType(issueType) ? MODELS.flash : MODELS.compose;
 }
+for (const note of SEL.notes) log(note);
+log(`方案编制/修订模型：planModel=${planModelKey}${SEL.plan.kind !== planModelKey ? `（清单无 MiMo，实际 ${SEL.plan.kind}）` : ""} → ${MODELS.plan}`);
+log(`要素核对/评审/正文编制模型：${MODELS.compose}`);
+log(`Flash 各行（S0/S1轻/S2/S6）：${MODELS.flash}；verdict 提取：${MODELS.extract}`);
 
 const REVIEW_CAP = 5;
 const GATE_BACKTO_CAP = 2;
@@ -2326,7 +2549,7 @@ const MARKER_EXTRACT_SYSTEM = [
 // 持久 subagent：仅两处刻意保留上下文（essay-common #18 §6）
 // - P1：S3 编制 = S5 修订同人（修订要记得当初取舍）
 // - V1：评审环前两轮同一评审员（评级标尺一致）；第 3 轮起换全新评审员
-const persistentPlanner = agent("方案编制者", { system: PLANNER_SYSTEM, model: planModelRefOf(planModelKey) });
+const persistentPlanner = agent("方案编制者", { system: PLANNER_SYSTEM, model: planModelRefOf() });
 const leadReviewer = agent("方案评审员", { system: LEAD_REVIEWER_SYSTEM, model: composeRef() });
 
 // ────────────────────────── ask 文本构造 ──────────────────────────
@@ -3964,7 +4187,7 @@ while (queue.length > 0) {
     }
   } else if (step === "S3") {
     phase("编制施工方案");
-    if (steps > STEP_CAP) return await capStop(planModelIdOf(planModelKey));
+    if (steps > STEP_CAP) return await capStop(planModelIdOf());
     const pc = await precheck(currentLabel);
     if (typeof pc === "string") return stopExternal(pc);
     const guardBefore = await snapshotCheckout();
@@ -3982,7 +4205,7 @@ while (queue.length > 0) {
       { key: "spillover", kind: "spillist" },
     ], `方案-verdict提取-${planVersion}`);
     if (got === null) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案的 verdict 无法解析", ["四层降级链走完仍拿不到 {done, splitNeeded}"], planModelIdOf(planModelKey));
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案的 verdict 无法解析", ["四层降级链走完仍拿不到 {done, splitNeeded}"], planModelIdOf());
     }
     const splitNeeded = fieldBoolOr(got.fields, "splitNeeded", false);
     const done = fieldBoolOr(got.fields, "done", false);
@@ -3995,23 +4218,23 @@ while (queue.length > 0) {
       return await stopWithNotice(
         "【情况说明】issue-to-ready 停止：S3 期间检出被改动",
         ["S3 方案编制前后 git status --porcelain 不一致（checkout 只读守卫）", `差异文件：${diffLinesOf(guardAfter)}`, "程序按只读守卫不回滚，请人工核查"],
-        planModelIdOf(planModelKey),
+        planModelIdOf(),
       );
     }
     if (!done) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案编制未完成", ["编制者回报 done=false（未产出可用方案），明细见其回答上下文"], planModelIdOf(planModelKey));
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案编制未完成", ["编制者回报 done=false（未产出可用方案），明细见其回答上下文"], planModelIdOf());
     }
     extractSeq += 1;
     // v0.4（P2-2）：方案全文提取提前到 splitNeeded 分支之前——拆分路径也要先发方案评论
     //（verdict 尾块随方案留痕，v0.3 整份方案塞进【情况说明】、尾块不留 issue）。
     let payload = await obtainMarked(persistentPlanner, raw, PLAN_BEGIN, PLAN_END, `方案全文提取-${planVersion}`);
     if (payload === null) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案全文标记缺失", ["<!--plan-begin--> / <!--plan-end--> 标记缺失或不配对，四层降级链走完仍提取不到"], planModelIdOf(planModelKey));
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案全文标记缺失", ["<!--plan-begin--> / <!--plan-end--> 标记缺失或不配对，四层降级链走完仍提取不到"], planModelIdOf());
     }
     // v0.6（#26 缺口 2）：拍板越界内容转出——先校验、后开 issue、回填 §11 占位符，最后才发布
     // 方案评论（拆分与否两条路都要走；发布出去的方案里不能留 {{spill:N}} 占位符）。
-    const spill = await handleSpillover(persistentPlanner, raw, got.fields, payload.text, pc.comments, planModelIdOf(planModelKey));
-    if (spill.kind === "stop") return await stopWithNotice(spill.title, spill.lines, planModelIdOf(planModelKey));
+    const spill = await handleSpillover(persistentPlanner, raw, got.fields, payload.text, pc.comments, planModelIdOf());
+    if (spill.kind === "stop") return await stopWithNotice(spill.title, spill.lines, planModelIdOf());
     if (spill.kind === "done") {
       payload = { text: spill.text, outside: payload.outside };
       got.fields = spill.fields !== null ? spill.fields : got.fields;
@@ -4024,9 +4247,9 @@ while (queue.length > 0) {
       // 含 verdict 尾块留痕）；随后只发一条简短【情况说明】通报，口径与 enterBlocked 对齐
       //（当前停在 / 谁解除 / 回退点 / 重跑会怎样），重跑说明如实：S3 会重新编制，但程序会
       // 注入本方案评论与其后的拍板记录。
-      const planUrl = await postCommentCapture(`【方案编制】施工方案 v${planVersion}（S3）`, stripLeadingLabelLine(payload.text), planModelIdOf(planModelKey), got.json);
+      const planUrl = await postCommentCapture(`【方案编制】施工方案 v${planVersion}（S3）`, stripLeadingLabelLine(payload.text), planModelIdOf(), got.json);
       if (planUrl === "") {
-        return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案评论发布失败", ["gh issue comment 退出码非 0"], planModelIdOf(planModelKey));
+        return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案评论发布失败", ["gh issue comment 退出码非 0"], planModelIdOf());
       }
       latestPlanUrl = planUrl;
       const planId = commentIdOfUrl(planUrl);
@@ -4058,7 +4281,7 @@ while (queue.length > 0) {
             : `续跑方式：确认真实标签后重跑本 workflow——S3 会重新编制方案（不是直接复用旧方案进入评审），但程序会把 issue 上已有的方案评论与其后的拍板记录注入编制指令：在它们的基础上编制，拍板记录优先于旧方案。`,
           "本条为情况说明，不请求动作；blocked 仅用于工作单元卡死（协作规范 §4.1），解除是外部事件。",
         ].join("\n"),
-        planModelIdOf(planModelKey),
+        planModelIdOf(),
         null,
       );
       if (!noticePosted) log("拆分通报评论发布失败");
@@ -4080,13 +4303,13 @@ while (queue.length > 0) {
     // v0.4（P2-2）：发布点剥掉正文首行的重复标签行（#121 实跑：方案正文首行自带第二个
     // 标签样式的标题行）——一条评论只留一个首行标签。
     // v0.5（P2-8）：发布点用指针版捕获评论链接，S4 评审注入评审对象，免每次全量扫 issue 评论。
-    const planUrlS3 = await postCommentCapture(`【方案编制】施工方案 v${planVersion}（S3）`, stripLeadingLabelLine(payload.text), planModelIdOf(planModelKey), got.json);
+    const planUrlS3 = await postCommentCapture(`【方案编制】施工方案 v${planVersion}（S3）`, stripLeadingLabelLine(payload.text), planModelIdOf(), got.json);
     if (planUrlS3 === "") {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案评论发布失败", ["gh issue comment 退出码非 0"], planModelIdOf(planModelKey));
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S3 方案评论发布失败", ["gh issue comment 退出码非 0"], planModelIdOf());
     }
     latestPlanUrl = planUrlS3;
     const mvS3 = await moveToHead();
-    if (!mvS3.ok) return await stopOnMoveFailure(mvS3, planModelIdOf(planModelKey));
+    if (!mvS3.ok) return await stopOnMoveFailure(mvS3, planModelIdOf());
   } else if (step === "S4") {
     phase("评审方案");
     if (steps > STEP_CAP) return await capStop(composeModelId());
@@ -4230,7 +4453,7 @@ while (queue.length > 0) {
     }
   } else if (step === "S5") {
     phase("按评审意见修订方案");
-    if (steps > STEP_CAP) return await capStop(planModelIdOf(planModelKey));
+    if (steps > STEP_CAP) return await capStop(planModelIdOf());
     const pc = await precheck(currentLabel);
     if (typeof pc === "string") return stopExternal(pc);
     const guardBefore = await snapshotCheckout();
@@ -4244,7 +4467,7 @@ while (queue.length > 0) {
     // 方案评论链接 + 整篇评审正文 + 拍板记录链接。「记得当初取舍」外包给 issue 留痕；
     // REVISE_FRESH_AGENT=false 时回退 v0.5 行为（persistentPlanner 同人），下一轮拿数据对比。
     const planner = REVISE_FRESH_AGENT
-      ? agent(`方案修订者-v${planVersion}`, { system: PLANNER_SYSTEM, model: planModelRefOf(planModelKey) })
+      ? agent(`方案修订者-v${planVersion}`, { system: PLANNER_SYSTEM, model: planModelRefOf() })
       : persistentPlanner;
     const baselineRef = latestPlanUrl === ""
       ? `issue 上最新一条【方案编制】施工方案/方案修订评论（gh issue view ${issueRef} -R ${repo} --json comments 自行找）`
@@ -4259,10 +4482,10 @@ while (queue.length > 0) {
       { key: "spillover", kind: "spillist" },
     ], `修订-verdict提取-${planVersion}`);
     if (got === null) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 修订的 verdict 无法解析", ["四层降级链走完仍拿不到 {done, pendingDecision, spillover}"], planModelIdOf(planModelKey));
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 修订的 verdict 无法解析", ["四层降级链走完仍拿不到 {done, pendingDecision, spillover}"], planModelIdOf());
     }
     if (!fieldBoolOr(got.fields, "done", false)) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 方案修订未完成", ["编制者回报 done=false（未产出修订稿）"], planModelIdOf(planModelKey));
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 方案修订未完成", ["编制者回报 done=false（未产出修订稿）"], planModelIdOf());
     }
     // v0.5（P1-3）：修订碰过 §14 时如实更新（新增挡施工条目 → true；已拍板定案移除 → false）。
     pendingDecision = fieldBoolOr(got.fields, "pendingDecision", false);
@@ -4270,11 +4493,11 @@ while (queue.length > 0) {
     extractSeq += 1;
     let payload = await obtainMarked(planner, raw, PLAN_BEGIN, PLAN_END, `修订全文提取-${planVersion}`);
     if (payload === null) {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 修订稿标记缺失", ["<!--plan-begin--> / <!--plan-end--> 标记缺失或不配对，四层降级链走完仍提取不到"], planModelIdOf(planModelKey));
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 修订稿标记缺失", ["<!--plan-begin--> / <!--plan-end--> 标记缺失或不配对，四层降级链走完仍提取不到"], planModelIdOf());
     }
     // v0.6（#26 缺口 2）：修订稿的 spillover 转出——先校验、后开 issue、回填占位符，再发布。
-    const spill = await handleSpillover(planner, raw, got.fields, payload.text, pc.comments, planModelIdOf(planModelKey));
-    if (spill.kind === "stop") return await stopWithNotice(spill.title, spill.lines, planModelIdOf(planModelKey));
+    const spill = await handleSpillover(planner, raw, got.fields, payload.text, pc.comments, planModelIdOf());
+    if (spill.kind === "stop") return await stopWithNotice(spill.title, spill.lines, planModelIdOf());
     if (spill.kind === "done") {
       payload = { text: spill.text, outside: payload.outside };
       got.fields = spill.fields !== null ? spill.fields : got.fields;
@@ -4285,9 +4508,9 @@ while (queue.length > 0) {
     // 打回修订一致）；v0.3 硬编码的【执行处置】语义（声称做事必附验证证据）盖不住「待再审」。
     // reviewAsk 对【方案编制】/【执行处置】的双匹配保留一个版本期，兼容旧评论。
     // v0.5（P2-8）：发布点用指针版捕获评论链接，供 S4 注入评审对象。
-    const planUrlS5 = await postCommentCapture(`【方案编制】方案修订 v${planVersion}${roundRef}`, stripLeadingLabelLine(payload.text), planModelIdOf(planModelKey), got.json);
+    const planUrlS5 = await postCommentCapture(`【方案编制】方案修订 v${planVersion}${roundRef}`, stripLeadingLabelLine(payload.text), planModelIdOf(), got.json);
     if (planUrlS5 === "") {
-      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 修订评论发布失败", ["gh issue comment 退出码非 0"], planModelIdOf(planModelKey));
+      return await stopWithNotice("【情况说明】issue-to-ready 停止：S5 修订评论发布失败", ["gh issue comment 退出码非 0"], planModelIdOf());
     }
     latestPlanUrl = planUrlS5;
     const guardAfter = await snapshotCheckout();
@@ -4295,13 +4518,13 @@ while (queue.length > 0) {
       return await stopWithNotice(
         "【情况说明】issue-to-ready 停止：S5 期间检出被改动",
         ["S5 方案修订前后 git status --porcelain 不一致（checkout 只读守卫；编制者应只读）", `差异文件：${diffLinesOf(guardAfter)}`, "程序按只读守卫不回滚，请人工核查"],
-        planModelIdOf(planModelKey),
+        planModelIdOf(),
       );
     }
     // P1 必修必再审：修订后回 S4
     queue.unshift("S4");
     const mvBack = await moveToHead();
-    if (!mvBack.ok) return await stopOnMoveFailure(mvBack, planModelIdOf(planModelKey));
+    if (!mvBack.ok) return await stopOnMoveFailure(mvBack, planModelIdOf());
   } else if (step === "S6") {
     phase("gate 流程检查");
     if (steps > STEP_CAP) return await capStop(MODELS.flash);
