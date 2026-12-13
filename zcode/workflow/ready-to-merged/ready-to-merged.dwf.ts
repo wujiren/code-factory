@@ -932,13 +932,14 @@ function findingsProblems(items: Finding[], p0: number, p1: number, p2: number):
   if (c2 !== p2) out.push(`尾块 p2=${p2} 与清单里 P2 条数 ${c2} 不一致`);
   return out;
 }
-// 首行裁决与尾块的一致性（「零 P0」↔ p0=0；「P1 ×N」↔ p1=N）。
+// 首行裁决与尾块的一致性（「零 P0」↔ p0=0；「P1 ×N」↔ p1=N；「P1 全闭」↔ p1=0）。
 function verdictLineProblems(line: string, p0: number, p1: number): string[] {
   const out: string[] = [];
   const l = normalize(line);
   if (/零\s*P0/.test(l) && p0 !== 0) out.push("首行写「零 P0」但尾块 p0 不是 0");
   const m = /P1\s*[×x]\s*(\d+)/.exec(l);
   if (m !== null && Number(m[1]) !== p1) out.push(`首行写「P1 ×${m[1]}」但尾块 p1=${p1}`);
+  if (/P1\s*全闭/.test(l) && p1 !== 0) out.push(`首行写「P1 全闭」但尾块 p1=${p1}`);
   return out;
 }
 // 禁止升格回锅：本轮定 P2 的条目，下轮不得原 id（或同标题）改标 P1 / P0 再提。带新事实够到锚点的
@@ -946,10 +947,10 @@ function verdictLineProblems(line: string, p0: number, p1: number): string[] {
 function upgradeViolations(items: Finding[], known: string[]): Finding[] {
   return items.filter((it) => (it.level === "P0" || it.level === "P1") && (known.includes(normalize(it.title)) || known.includes(it.id)));
 }
+// 进「已定 P2」名单的键只有 id 与标题。of 是它指向的上一环节条目，不是它自己——收进来的话，
+// 被某个 P2 的 of 指到的旧 P1 下一轮会被 upgradeViolations 当成升格回锅而从必修清单里消失。
 function findingKey(it: Finding): string[] {
-  const keys = [it.id, normalize(it.title)];
-  if (it.of !== "") keys.push(it.of);
-  return keys;
+  return [it.id, normalize(it.title)];
 }
 function parseFindings(raw: string): Finding[] | null {
   const m = extractMarked(raw, FINDINGS_BEGIN, FINDINGS_END);
