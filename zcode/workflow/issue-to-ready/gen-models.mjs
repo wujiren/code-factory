@@ -227,7 +227,7 @@ function main() {
   for (const [role, ids] of built.emitted) {
     const spec = specsRes.specs.get(role);
     if (ids.length === 0) {
-      console.log(`  ${role}（${spec.modelId}$${spec.level}）：清单里没有可用组合——运行入口会停并写明缺口`);
+      console.log(`  ${role}（${spec.modelId}$${spec.level}）：清单里没有可用组合——运行入口按替代规则处置（可能自动替代或停），无路可走即停并写明缺口（README「模型分配」）`);
     } else {
       console.log(`  ${role}（${spec.modelId}$${spec.level}）：${ids.join("、")}`);
     }

@@ -975,6 +975,32 @@ isTrue(
 );
 eq("planModel 取值表只有 mimo 与 glm", PLAN_MODEL_VALUES, ["mimo", "glm"]);
 isTrue("planModel 表内每个值都合法", PLAN_MODEL_VALUES.every((v) => planModelArgCheck(v) === ""), "取值表与校验必须一致");
+// flashModel（v0.8，code-factory#17 跨模型替代）：取值与默认（不传＝auto——有 Flash 用 Flash、
+// 缺 Flash 自动改走 MiMo；auto 不是合法入参，它只是「不传」的内部形态）
+eq("flashModel 不传 → 默认键 auto", flashModelKeyOf(undefined), "auto");
+eq("flashModel 空串 → 默认键 auto", flashModelKeyOf(""), "auto");
+eq("flashModel null → 默认键 auto", flashModelKeyOf(null), "auto");
+eq("flashModel flash → flash", flashModelKeyOf("flash"), "flash");
+eq("flashModel mimo → mimo", flashModelKeyOf("mimo"), "mimo");
+eq("flashModel 不传不报错", flashModelArgCheck(undefined), "");
+eq("flashModel 空串不报错", flashModelArgCheck(""), "");
+eq("flashModel null 不报错", flashModelArgCheck(null), "");
+eq("flashModel flash 不报错", flashModelArgCheck("flash"), "");
+eq("flashModel mimo 不报错", flashModelArgCheck("mimo"), "");
+isTrue("flashModel 大小写不认（FLASH 必须拒）", flashModelArgCheck("FLASH") !== "", "区分大小写，不得静默回落");
+isTrue("flashModel 前后空白不认（' mimo ' 必须拒）", flashModelArgCheck(" mimo ") !== "", "不自动 trim——参数原样生效");
+isTrue("flashModel 内部键 auto 不是合法入参（必须拒）", flashModelArgCheck("auto") !== "", "auto 是「不传」的内部形态，显式传要拒");
+isTrue("flashModel 串用 planModel 的值不认（glm 必须拒）", flashModelArgCheck("glm") !== "", "参数取值不得互通");
+isTrue("flashModel 模型全名不认（GLM-5.3-Flash 必须拒）", flashModelArgCheck("GLM-5.3-Flash") !== "", "只认 flash / mimo");
+isTrue("flashModel 非字符串拒（数字）", flashModelArgCheck(3) !== "", "需要是字符串");
+isTrue(
+  "flashModel 未知值的报错点名收到的值与合法值",
+  flashModelArgCheck("gpt").includes("gpt") && flashModelArgCheck("gpt").includes("flash") && flashModelArgCheck("gpt").includes("mimo"),
+  "报错要写明收到了什么、只认什么",
+);
+eq("flashModel 取值表只有 flash 与 mimo", FLASH_MODEL_VALUES, ["flash", "mimo"]);
+isTrue("flashModel 表内每个值都合法", FLASH_MODEL_VALUES.every((v) => flashModelArgCheck(v) === ""), "取值表与校验必须一致");
+isTrue("flashModel 校验与键映射口径一致", FLASH_MODEL_VALUES.every((v) => flashModelKeyOf(v) === v), "过检的值 flashModelKeyOf 原样返回");
 // 账号参数（glm54Account / flashAccount 共用校验）：取值与默认（不传＝按清单自动选）
 eq("账号参数 不传 → 显式 null（清单决定）", explicitAccountOf(undefined), null);
 eq("账号参数 空串 → null", explicitAccountOf(""), null);
@@ -1000,17 +1026,20 @@ eq("账号参数 取值表只有 start 与 coding", ACCOUNT_VALUES, ["start", "c
 isTrue("账号参数 表内每个值都合法", ACCOUNT_VALUES.every((v) => accountArgCheck(v) === ""), "取值表与校验必须一致");
 isTrue("账号参数 校验与显式取值口径一致", ACCOUNT_VALUES.every((v) => explicitAccountOf(v) === v), "过检的值 explicitAccountOf 原样返回");
 
-// ────────────────── 第 18 组：清单驱动选账号（selectModels，code-factory#13） ──────────────────
+// ────────────────── 第 18 组：清单驱动选账号（selectModels，code-factory#13／#17） ──────────────────
 // 样例取 2026-12-13 清单（issue #13「已核实的事实」表）与若干模拟清单。不变量：
 // ① 2026-12-13 清单下默认选型与 main@c3fdc13 的默认行为逐项一致（验收 1）；② Start Plan 有
-// Flash 就自动切过去、署名跟走（验收 2）；③ 清单缺用到的模型入口即停、写明缺什么（验收 3）；
-// ④ 清单无 MiMo 时 S3/S5 改走 GLM-5.4$max（讨论 49 待拍板第 1 条已拍板）；⑤ 显式账号不在
-// 清单里照样停；⑥ 候选账号收窄（评审 P1-2）：GLM/Flash 只认 Start Plan 与 Individual
-// Coding Plan、MiMo 角色只认 MiMo Token Plan，没点名的提供方（含 Idle/Highspeed）永不自动选。
+// Flash 就自动切过去、署名跟走（验收 2）；③ 清单缺用到的模型入口即停、写明缺什么（验收 3；
+// v0.8 起 Flash 缺席走替代，钉住或双缺才停）；④ 清单无 MiMo 时 S3/S5 改走 GLM-5.4$max
+// （讨论 49 待拍板第 1 条已拍板）；⑤ 显式账号不在清单里照样停（不触发替代）；⑥ 候选账号
+// 收窄（评审 P1-2）：GLM/Flash 只认 Start Plan 与 Individual Coding Plan、MiMo 角色只认
+// MiMo Token Plan，没点名的提供方（含 Idle/Highspeed）永不自动选；⑦ 跨模型替代（v0.8，
+// code-factory#17）：清单缺 Flash 默认全行改走 MiMo$enabled 并留痕、flashModel=flash 钉住
+// 即停、flashModel=mimo 强制走 MiMo、Flash 与 MiMo 双缺即停、替代后署名与引用同源。
 function invRow(providerId: string, modelId: string, providerLabel: string, levels: string[], disabledReason = ""): GenModelRow {
   return { providerId, modelId, providerLabel, levels, disabledReason };
 }
-const DEF_OPTS: SelectModelsOpts = { plan: "mimo", glm54Acct: null, flashAcct: null };
+const DEF_OPTS: SelectModelsOpts = { plan: "mimo", glm54Acct: null, flashAcct: null, flashModel: "auto" };
 eq(
   "ROLE_SPECS/五个角色的模型与档位（与 gen-models 的契约）",
   Object.entries(ROLE_SPECS).map(([r, s]) => [r, s.modelId, s.level]),
@@ -1045,16 +1074,16 @@ if (sel1213.ok) {
   eq("清单1213/verdict 提取＝Individual Coding Plan Flash$low（与 main@c3fdc13 默认一致）", sel1213.sel.extract.id, CODING_FLASH_LOW);
   eq("清单1213/默认无 notes", sel1213.sel.notes, []);
 }
-const sel1213c = selectModels(L1213, { plan: "mimo", glm54Acct: "coding", flashAcct: "coding" });
+const sel1213c = selectModels(L1213, { plan: "mimo", glm54Acct: "coding", flashAcct: "coding", flashModel: "auto" });
 if (sel1213c.ok) {
   eq("清单1213/glm54Account=coding → 评审走 Individual Coding Plan", sel1213c.sel.compose.id, CODING_HIGH);
   eq("清单1213/planModel=mimo 不随账号变", sel1213c.sel.plan.id, MIMO_ID);
 }
-const sel1213g = selectModels(L1213, { plan: "glm", glm54Acct: "start", flashAcct: null });
+const sel1213g = selectModels(L1213, { plan: "glm", glm54Acct: "start", flashAcct: null, flashModel: "auto" });
 if (sel1213g.ok) {
   eq("清单1213/planModel=glm＋start → Start Plan GLM-5.4$max", sel1213g.sel.plan.id, START_MAX);
 }
-const sel1213gc = selectModels(L1213, { plan: "glm", glm54Acct: "coding", flashAcct: null });
+const sel1213gc = selectModels(L1213, { plan: "glm", glm54Acct: "coding", flashAcct: null, flashModel: "auto" });
 if (sel1213gc.ok) {
   eq("清单1213/planModel=glm＋coding → Individual Coding Plan GLM-5.4$max", sel1213gc.sel.plan.id, CODING_MAX);
 }
@@ -1070,21 +1099,34 @@ if (selFs.ok) {
   eq("Start Plan 有 Flash/各行自动切 Start Plan（验收 2）", selFs.sel.flash.id, "account:bigmodel-start-plan/GLM-5.3-Flash$high");
   eq("Start Plan 有 Flash/提取同走（署名跟走）", selFs.sel.extract.id, "account:bigmodel-start-plan/GLM-5.3-Flash$low");
 }
-const selFsC = selectModels(L_FLASH_ON_START, { plan: "mimo", glm54Acct: null, flashAcct: "coding" });
+const selFsC = selectModels(L_FLASH_ON_START, { plan: "mimo", glm54Acct: null, flashAcct: "coding", flashModel: "auto" });
 if (selFsC.ok) {
   eq("Start Plan 有 Flash/flashAccount=coding 显式仍走 coding", selFsC.sel.flash.id, CODING_FLASH_HIGH);
 }
-// 模拟清单：没有 GLM-5.3-Flash（验收 3）——入口即停、写明缺什么、不写 issue
+// 模拟清单：没有 GLM-5.3-Flash——v0.8（code-factory#17）默认（auto）自动改走 MiMo 并留痕；
+// flashModel=flash 钉住不换才入口即停（验收 3 的 v0.8 口径）
 const L_NO_FLASH: GenModelRow[] = [
   invRow("account:bigmodel-start-plan", "GLM-5.4", "Start Plan", ["low", "high", "max"]),
   invRow("xiaomi-mimo-token-plan", "mimo-v2.6-pro", "MiMo Token Plan", ["disabled", "enabled"]),
 ];
 const selNf = selectModels(L_NO_FLASH, DEF_OPTS);
-isTrue("缺 Flash/入口即停（验收 3）", !selNf.ok, "GLM-5.3-Flash 全档缺失必须停");
-if (!selNf.ok) {
-  isTrue("缺 Flash/写明缺什么（$high）", selNf.problems.some((p) => p.includes("GLM-5.3-Flash$high")), "问题行要点名模型×档位");
-  isTrue("缺 Flash/写明缺什么（$low）", selNf.problems.some((p) => p.includes("GLM-5.3-Flash$low")), "提取档也要点名");
+isTrue("缺 Flash/默认自动替代到 MiMo（v0.8）", selNf.ok, "清单缺 Flash、MiMo 在场应改走 MiMo");
+if (selNf.ok) {
+  eq("缺 Flash/自动替代后 Flash 各行＝MiMo$enabled", selNf.sel.flash.id, MIMO_ID);
+  eq("缺 Flash/自动替代后 verdict 提取＝MiMo$enabled（$low→$enabled 升档）", selNf.sel.extract.id, MIMO_ID);
+  eq("缺 Flash/替代选型角色落在 planMimo（生成表同键）", selNf.sel.flash.role, "planMimo");
+  isTrue("缺 Flash/notes 留痕替代", selNf.sel.notes.some((n) => n.includes("GLM-5.3-Flash") && n.includes(MIMO_ID)), "替代要在日志留痕");
+  isTrue("缺 Flash/notes 点名提取升档", selNf.sel.notes.some((n) => n.includes("low") && n.includes("升")), "low→enabled 要留痕");
 }
+const selNfPin = selectModels(L_NO_FLASH, { ...DEF_OPTS, flashModel: "flash" });
+isTrue("缺 Flash＋flashModel=flash 钉住/入口即停", !selNfPin.ok, "显式钉住不替代（验收 3）");
+if (!selNfPin.ok) {
+  isTrue("缺 Flash 钉住/写明缺什么（$high）", selNfPin.problems.some((p) => p.includes("GLM-5.3-Flash$high")), "问题行要点名模型×档位");
+  isTrue("缺 Flash 钉住/写明缺什么（$low）", selNfPin.problems.some((p) => p.includes("GLM-5.3-Flash$low")), "提取档也要点名");
+  isTrue("缺 Flash 钉住/写明钉住缘由", selNfPin.problems.some((p) => p.includes("flashModel=flash") && p.includes("钉住")), "要写明是显式钉住不换");
+}
+const selNfForce = selectModels(L_NO_FLASH, { ...DEF_OPTS, flashModel: "mimo" });
+isTrue("缺 Flash＋flashModel=mimo 强制/走 MiMo", selNfForce.ok && selNfForce.sel.flash.id === MIMO_ID, "强制路径与自动替代同落点");
 // 模拟清单：没有 MiMo → S3/S5 改走 GLM-5.4$max（待拍板第 1 条已拍板）
 const L_NO_MIMO: GenModelRow[] = [
   invRow("account:bigmodel-start-plan", "GLM-5.4", "Start Plan", ["low", "high", "max"]),
@@ -1101,12 +1143,13 @@ const L_NOTHING_PLAN: GenModelRow[] = [invRow("account:bigmodel-individual-codin
 const selNp = selectModels(L_NOTHING_PLAN, DEF_OPTS);
 isTrue("缺 MiMo 且缺 GLM-5.4/入口即停", !selNp.ok, "S3/S5 两个候选都没有必须停");
 // 显式账号不在清单里 → 停（人工后备的边界）
-const selExp = selectModels(L1213, { plan: "mimo", glm54Acct: "start", flashAcct: "start" });
+const selExp = selectModels(L1213, { plan: "mimo", glm54Acct: "start", flashAcct: "start", flashModel: "auto" });
 isTrue("显式 start 但 Start Plan 无 Flash/入口即停", !selExp.ok, "显式指定的组合不在清单里照样停");
 if (!selExp.ok) {
   isTrue("显式不命中/报错点名显式账号与缘由", selExp.problems.some((p) => p.includes("Start Plan") && p.includes("不在清单里")), "要写明是显式指定落空");
 }
-// Idle / Highspeed 不是替代账号
+// Idle / Highspeed 不是替代账号——Flash 只在它们手里＝整体不可用（v0.8 起默认替代到 MiMo，
+// flashModel=flash 钉住才停）
 const L_ONLY_IDLE: GenModelRow[] = [
   invRow("account:bigmodel-start-plan", "GLM-5.4", "Start Plan", ["low", "high", "max"]),
   invRow("account:bigmodel-idle-plan", "GLM-5.3-Flash", "BigModel Idle plan", ["low", "high"]),
@@ -1114,9 +1157,11 @@ const L_ONLY_IDLE: GenModelRow[] = [
   invRow("xiaomi-mimo-token-plan", "mimo-v2.6-pro", "MiMo Token Plan", ["disabled", "enabled"]),
 ];
 const selOi = selectModels(L_ONLY_IDLE, DEF_OPTS);
-isTrue("只有 Idle/Highspeed 有 Flash/入口即停", !selOi.ok, "它们不是替代账号");
-if (!selOi.ok) {
-  isTrue("只有 Idle/Highspeed/报错点名它们", selOi.problems.some((p) => p.includes("不是替代账号") && p.includes("Idle")), "要写明为什么不选");
+isTrue("只有 Idle/Highspeed 有 Flash/默认自动替代到 MiMo（v0.8）", selOi.ok && selOi.sel.flash.id === MIMO_ID, "它们不是替代账号＝Flash 整体不可用，改走 MiMo");
+const selOiPin = selectModels(L_ONLY_IDLE, { ...DEF_OPTS, flashModel: "flash" });
+isTrue("只有 Idle/Highspeed 有 Flash＋钉住/入口即停", !selOiPin.ok, "它们不是替代账号");
+if (!selOiPin.ok) {
+  isTrue("只有 Idle/Highspeed/报错点名它们", selOiPin.problems.some((p) => p.includes("不是替代账号") && p.includes("Idle")), "要写明为什么不选");
 }
 // disabled 行不可用
 const L_DISABLED_MIMO: GenModelRow[] = [
@@ -1127,13 +1172,53 @@ const L_DISABLED_MIMO: GenModelRow[] = [
 const selDm = selectModels(L_DISABLED_MIMO, DEF_OPTS);
 isTrue("MiMo 行 disabled/改走 GLM-5.4（disabled 不可选）", selDm.ok && selDm.sel.plan.kind === "glm", "disabled 行不算候选");
 const selDf = selectModels([invRow("account:bigmodel-individual-coding-plan", "GLM-5.3-Flash", "BigModel Individual Coding Plan", ["low", "high"], "quota")], DEF_OPTS);
-isTrue("Flash 行 disabled/入口即停并写明 disabled", !selDf.ok && selDf.problems.some((p) => p.includes("disabled")), "只有 disabled 行时要点名");
+isTrue("Flash 行 disabled 且无 MiMo/入口即停并写明 disabled", !selDf.ok && selDf.problems.some((p) => p.includes("disabled")), "只有 disabled 行时要点名");
+isTrue("Flash disabled 且无 MiMo/替代失败也点名", !selDf.ok && selDf.problems.some((p) => p.includes("替代模型 mimo-v2.6-pro$enabled 也不可用")), "替代无路要写明");
+// ── v0.8 跨模型替代专项（code-factory#17）：强制 / 双缺 / disabled 可替代 / 留痕 ──
+const L_DISABLED_FLASH_SUB: GenModelRow[] = [
+  invRow("account:bigmodel-start-plan", "GLM-5.4", "Start Plan", ["low", "high", "max"]),
+  invRow("account:bigmodel-individual-coding-plan", "GLM-5.3-Flash", "BigModel Individual Coding Plan", ["low", "high"], "quota exhausted"),
+  invRow("xiaomi-mimo-token-plan", "mimo-v2.6-pro", "MiMo Token Plan", ["disabled", "enabled"]),
+];
+const selDs = selectModels(L_DISABLED_FLASH_SUB, DEF_OPTS);
+isTrue("Flash 全是 disabled 行/默认自动替代到 MiMo", selDs.ok && selDs.sel.flash.id === MIMO_ID, "disabled-only 算 Flash 整体不可用，MiMo 在场即替代");
+const selDs2 = selectModels(L_DISABLED_FLASH_SUB, { ...DEF_OPTS, flashModel: "flash" });
+isTrue("Flash 全是 disabled 行＋钉住/停并写明 disabled", !selDs2.ok && selDs2.problems.some((p) => p.includes("disabled")), "钉住时 disabled 缺口照停");
+// 双缺：Flash 与 MiMo 都没有 → 停，两头都点名
+const L_NEITHER: GenModelRow[] = [
+  invRow("account:bigmodel-start-plan", "GLM-5.4", "Start Plan", ["low", "high", "max"]),
+  invRow("account:bigmodel-individual-coding-plan", "GLM-5.4", "BigModel Individual Coding Plan", ["low", "high", "max"]),
+];
+const selDn = selectModels(L_NEITHER, DEF_OPTS);
+isTrue("Flash 与 MiMo 双缺/入口即停", !selDn.ok, "替代无路可走必须停");
+if (!selDn.ok) {
+  isTrue("双缺/Flash 缺口点名", selDn.problems.some((p) => p.includes("GLM-5.3-Flash$high")), "原缺口要留");
+  isTrue("双缺/替代模型缺口点名", selDn.problems.some((p) => p.includes("替代模型 mimo-v2.6-pro$enabled 也不可用")), "替代失败要写明");
+}
+// 强制 mimo：Flash 在场也换；MiMo 不在场就停
+const selForce = selectModels(L1213, { ...DEF_OPTS, flashModel: "mimo" });
+isTrue("flashModel=mimo 强制/Flash 在场也走 MiMo", selForce.ok && selForce.sel.flash.id === MIMO_ID && selForce.sel.extract.id === MIMO_ID, "强制路径不经 Flash");
+if (selForce.ok) {
+  isTrue("flashModel=mimo 强制/notes 留痕", selForce.sel.notes.some((n) => n.includes("flashModel=mimo") && n.includes("强制")), "强制要留痕");
+  eq("flashModel=mimo 强制/方案编制不受影响", selForce.sel.plan.id, MIMO_ID);
+  eq("flashModel=mimo 强制/要素核对评审不受影响", selForce.sel.compose.id, START_HIGH);
+}
+const selForceNoMimo = selectModels([L_NEITHER[0]], { ...DEF_OPTS, flashModel: "mimo" });
+isTrue("flashModel=mimo 强制但 MiMo 缺/入口即停", !selForceNoMimo.ok, "强制目标不在清单必须停");
+const selForceAcct = selectModels(L1213, { ...DEF_OPTS, flashAcct: "coding", flashModel: "mimo" });
+isTrue(
+  "flashModel=mimo＋flashAccount/账号不生效且留痕",
+  selForceAcct.ok && selForceAcct.sel.flash.id === MIMO_ID && selForceAcct.sel.notes.some((n) => n.includes("flashAccount 不生效")),
+  "MiMo 角色只认 MiMo Token Plan，账号参数不适用要写明",
+);
+const selAutoAcct = selectModels(L_NO_FLASH, { ...DEF_OPTS, flashAcct: "coding" });
+isTrue("显式 flashAccount 但模型整体缺席/仍按缺口替代", selAutoAcct.ok && selAutoAcct.sel.flash.id === MIMO_ID, "显式账号落空与模型缺席是两回事：缺席可替代");
 // 档位缺口：有模型、缺档
 const L_NO_MAX: GenModelRow[] = [
   invRow("account:bigmodel-start-plan", "GLM-5.4", "Start Plan", ["low", "high"]),
   invRow("account:bigmodel-individual-coding-plan", "GLM-5.3-Flash", "BigModel Individual Coding Plan", ["low", "high"]),
 ];
-const selNm2 = selectModels(L_NO_MAX, { plan: "glm", glm54Acct: null, flashAcct: null });
+const selNm2 = selectModels(L_NO_MAX, { plan: "glm", glm54Acct: null, flashAcct: null, flashModel: "auto" });
 isTrue("GLM-5.4 有模型但无 max 档/入口即停", !selNm2.ok, "$max 档缺失必须停");
 if (!selNm2.ok) {
   isTrue("缺档/报错写明没有 max 档", selNm2.problems.some((p) => p.includes("没有 max 档")), "档位缺口要可诊断");
@@ -1207,6 +1292,10 @@ isTrue(
 );
 if (sel1213.ok) {
   eq("signatureIdsOf/署名表与选型结果同源", signatureIdsOf(sel1213.sel), { plan: MIMO_ID, compose: START_HIGH, flash: CODING_FLASH_HIGH, extract: CODING_FLASH_LOW });
+}
+if (selNf.ok) {
+  eq("signatureIdsOf/替代后署名表如实标 MiMo", signatureIdsOf(selNf.sel), { plan: MIMO_ID, compose: START_HIGH, flash: MIMO_ID, extract: MIMO_ID });
+  eq("genRefOf/替代角色从 planMimo 键取引用（与生成表同键）", genRefOf(fakeRefs, selNf.sel.flash.role, selNf.sel.flash.id), "REF-mimo");
 }
 
 // ────────────────────────── 汇总 ──────────────────────────

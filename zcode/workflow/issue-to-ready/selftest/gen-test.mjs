@@ -154,12 +154,12 @@ const L1213 = L1213_LINES.join("\n");
       "</models>",
     ].join("\n"),
   );
-  isTrue("缺 Flash/退出码 0（副本照常产出，入口才停）", r.code === 0, `退出码 ${r.code}：${r.stderr}`);
+  isTrue("缺 Flash/退出码 0（副本照常产出，缺口由入口处置）", r.code === 0, `退出码 ${r.code}：${r.stderr}`);
   const lits = literalsOf(r.outText);
   isTrue("缺 Flash/表里没有 Flash 字面量", lits.every((id) => !id.includes("GLM-5.3-Flash")), `不该出现：${lits.join("、")}`);
   isTrue("缺 Flash/flash 组是空对象", /flash: \{\},/.test(r.outText), "空角色也要写键（类型齐全）");
   isTrue("缺 Flash/extract 组是空对象", /extract: \{\},/.test(r.outText), "空角色也要写键");
-  isTrue("缺 Flash/报告写明入口会停", r.stdout.includes("入口会停"), `报告没提缺口：${r.stdout}`);
+  isTrue("缺 Flash/报告写明替代规则与缺口", r.stdout.includes("替代规则") && r.stdout.includes("缺口"), `报告没提缺口：${r.stdout}`);
 }
 
 // ── 5. disabled 行不写字面量、报告点名 ──
@@ -247,10 +247,13 @@ const L1213 = L1213_LINES.join("\n");
   const lineOf = (re) => lines.findIndex((l) => re.test(l));
   const planConst = lineOf(/^\s*const PLAN_MODEL_VALUES\b/);
   const accountConst = lineOf(/^\s*const ACCOUNT_VALUES\b/);
+  const flashModelConst = lineOf(/^\s*const FLASH_MODEL_VALUES\b/);
   const planCall = lineOf(/planModelArgCheck\(args\./);
   const accountCall = lineOf(/accountArgCheck\(args\./);
+  const flashModelCall = lineOf(/flashModelArgCheck\(args\./);
   isTrue("结构/PLAN_MODEL_VALUES 初始化在 planModelArgCheck 调用之前", planConst >= 0 && planConst < planCall, `常量行 ${planConst}，调用行 ${planCall}`);
   isTrue("结构/ACCOUNT_VALUES 初始化在 accountArgCheck 调用之前", accountConst >= 0 && accountConst < accountCall, `常量行 ${accountConst}，调用行 ${accountCall}`);
+  isTrue("结构/FLASH_MODEL_VALUES 初始化在 flashModelArgCheck 调用之前", flashModelConst >= 0 && flashModelConst < flashModelCall, `常量行 ${flashModelConst}，调用行 ${flashModelCall}`);
 }
 
 rmSync(work, { recursive: true, force: true });
