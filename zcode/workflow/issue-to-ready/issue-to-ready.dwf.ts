@@ -417,7 +417,7 @@ const ROLE_SPECS: Record<ModelRole, { modelId: string; level: string; purpose: s
 // 序取清单里第一个有的（Start Plan → Individual Coding Plan；MiMo 角色只认 MiMo Token Plan；
 // 其余提供方包括 Idle plan / Highspeed card 一律不是替代账号、永不选——换提供方是用户的决定）；
 // 显式账号参数（glm54Account / flashAccount）是人工后备，指定的组合不在清单里照样入口即停。
-// 清单里没有 MiMo 时 S3/S5 改走 GLM-5.4$max（讨论 49 待拍板第 1 条的推定；不再二次替代）。
+// 清单里没有 MiMo 时 S3/S5 改走 GLM-5.4$max（讨论 49 待拍板第 1 条已拍板走 GLM-5.4；不再二次替代）。
 // - 方案编制（S3）与方案修订（S5）：planModel=mimo（默认）或 glm。要素核对与方案评审是裁决
 //   位（错了没有下游兜底），模型不换，只换账号。
 // 可自动选的账号按角色收紧（2026-12-13 评审 P1-2）：GLM/Flash 各行只认 Start Plan 与

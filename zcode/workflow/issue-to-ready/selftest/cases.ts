@@ -1004,7 +1004,7 @@ isTrue("账号参数 校验与显式取值口径一致", ACCOUNT_VALUES.every((v
 // 样例取 2026-12-13 清单（issue #13「已核实的事实」表）与若干模拟清单。不变量：
 // ① 2026-12-13 清单下默认选型与 main@c3fdc13 的默认行为逐项一致（验收 1）；② Start Plan 有
 // Flash 就自动切过去、署名跟走（验收 2）；③ 清单缺用到的模型入口即停、写明缺什么（验收 3）；
-// ④ 清单无 MiMo 时 S3/S5 改走 GLM-5.4$max（讨论 49 待拍板第 1 条的推定）；⑤ 显式账号不在
+// ④ 清单无 MiMo 时 S3/S5 改走 GLM-5.4$max（讨论 49 待拍板第 1 条已拍板）；⑤ 显式账号不在
 // 清单里照样停；⑥ 候选账号收窄（评审 P1-2）：GLM/Flash 只认 Start Plan 与 Individual
 // Coding Plan、MiMo 角色只认 MiMo Token Plan，没点名的提供方（含 Idle/Highspeed）永不自动选。
 function invRow(providerId: string, modelId: string, providerLabel: string, levels: string[], disabledReason = ""): GenModelRow {
@@ -1085,7 +1085,7 @@ if (!selNf.ok) {
   isTrue("缺 Flash/写明缺什么（$high）", selNf.problems.some((p) => p.includes("GLM-5.3-Flash$high")), "问题行要点名模型×档位");
   isTrue("缺 Flash/写明缺什么（$low）", selNf.problems.some((p) => p.includes("GLM-5.3-Flash$low")), "提取档也要点名");
 }
-// 模拟清单：没有 MiMo → S3/S5 改走 GLM-5.4$max（待拍板第 1 条推定）
+// 模拟清单：没有 MiMo → S3/S5 改走 GLM-5.4$max（待拍板第 1 条已拍板）
 const L_NO_MIMO: GenModelRow[] = [
   invRow("account:bigmodel-start-plan", "GLM-5.4", "Start Plan", ["low", "high", "max"]),
   invRow("account:bigmodel-individual-coding-plan", "GLM-5.3-Flash", "BigModel Individual Coding Plan", ["low", "high"]),
