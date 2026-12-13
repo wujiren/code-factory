@@ -239,6 +239,20 @@ const L1213 = L1213_LINES.join("\n");
   eq("区块外逐字节不变", cut(r.outText), cut(tpl));
 }
 
+// ── 10. 结构断言（2026-12-13 评审 P0-1 防回归）：校验函数读的取值常量必须在调用之前初始化──
+// 函数声明会提升、const 有暂时性死区：常量声明在调用之后，显式传参就 ReferenceError 崩溃，
+// tsc 与 snippet 自测都看不见。本断言盯脚本文本里的行序。
+{
+  const lines = readFileSync(TEMPLATE, "utf8").split("\n");
+  const lineOf = (re) => lines.findIndex((l) => re.test(l));
+  const planConst = lineOf(/^\s*const PLAN_MODEL_VALUES\b/);
+  const accountConst = lineOf(/^\s*const ACCOUNT_VALUES\b/);
+  const planCall = lineOf(/planModelArgCheck\(args\./);
+  const accountCall = lineOf(/accountArgCheck\(args\./);
+  isTrue("结构/PLAN_MODEL_VALUES 初始化在 planModelArgCheck 调用之前", planConst >= 0 && planConst < planCall, `常量行 ${planConst}，调用行 ${planCall}`);
+  isTrue("结构/ACCOUNT_VALUES 初始化在 accountArgCheck 调用之前", accountConst >= 0 && accountConst < accountCall, `常量行 ${accountConst}，调用行 ${accountCall}`);
+}
+
 rmSync(work, { recursive: true, force: true });
 console.log(`gen-test：${passed + failed} 个断言，${passed} 过，${failed} 败`);
 if (failed > 0) {

@@ -33,17 +33,30 @@ args:
 */
 
 // ============================================================================
-// issue-to-ready v0.6 —— 把一个 GitHub issue 按状态机推进到 status:ready
+// issue-to-ready v0.7 —— 把一个 GitHub issue 按状态机推进到 status:ready
 // 设计源：wujiren/essay-common discussion #18（方案与详细配置，10 节）
 //
+// v0.7 增量（模型表按当次清单生成，essay-common 讨论 49「D14」/ code-factory#13）：
+// - 模型字面量不再写死：gen-models.mjs 按当次 ListModels 清单生成脚本副本的模型表区块
+//   （只写清单里存在的「账号 × 模型」组合——写全候选反而启动即拒）；启动固定三步：ListModels
+//   取清单 → 生成器产出副本 → 以 path 启动副本。
+// - 选账号（入口纯函数 selectModels）：每个用到的「模型 × 档位」按 Start Plan → Individual
+//   Coding Plan 取清单里第一个有的；MiMo 角色只认 MiMo Token Plan，其余提供方（含 Idle
+//   plan / Highspeed card）不是替代账号、永不自动选上。清单缺口入口即停、写明缺什么、不写
+//   issue；清单无 MiMo 时 S3/S5 自动改走 GLM-5.4$max 并留痕（不再二次替代）。
+// - 三个启动参数：planModel（默认 mimo）、glm54Account、flashAccount（GLM-5.3-Flash 各行）。
+//   账号不传＝按当次清单自动选（Start Plan 优先），显式指定作人工后备，指定的组合不在清单里
+//   照样入口即停。
+//
 // v0.6 增量（模型分配，essay-common 讨论 44「D12」；默认值由维护者 2026-12-12 定）：
-// - S3 方案编制与 S5 方案修订默认改用 MiMo（xiaomi-mimo-token-plan/mimo-v2.6-pro$enabled）。
-//   评审位的错没有下游兜底，所以未经验证的模型放在「错了有人接」的编制位；评审位本身不动。
-//   参数 planModel 可切回 glm（GLM-5.4$max）。
+// - S3 方案编制与 S5 方案修订默认改用 MiMo（mimo-v2.6-pro$enabled）。评审位的错没有下游
+//   兜底，所以未经验证的模型放在「错了有人接」的编制位；评审位本身不动。参数 planModel
+//   可切回 glm（GLM-5.4$max）。
 // - GLM-5.4 的各处（要素核对、方案评审、bug/feature 的正文编制，以及 planModel 为 glm 时的
-//   方案编制与修订）默认改走 Start Plan 账号；参数 glm54Account 可切回 coding（Individual
-//   Coding Plan）。GLM-5.3-Flash 各环节不动（Start Plan 没有这个模型）。
-// - 两个参数都只认约定的取值（区分大小写），其余值入口即停——不静默回落，回落会让运行记录
+//   方案编制与修订）在 v0.6 默认固定走 Start Plan 账号、参数 glm54Account 可切回 coding
+//   （Individual Coding Plan）；GLM-5.3-Flash 各环节 v0.6 固定 Individual Coding Plan——
+//   v0.7 起两者都按当次清单自动选（Start Plan 优先），glm54Account / flashAccount 变显式后备。
+// - 参数都只认约定的取值（区分大小写），其余值入口即停——不静默回落，回落会让运行记录
 //   标错模型。模型引用与评论署名由同一处选出，署名不可能与实际模型对不上。
 // - 正文编制不换模型：要素核对只查齐备性，转办 task 更是没有方案评审（讨论 44 评审意见 P1-1）。
 //
@@ -293,8 +306,14 @@ const issueRef = String(issueNum);
 // 模型分配的三个参数（essay-common 讨论 44「D12」常态分配 + 讨论 49「D14」/ code-factory#13
 // 清单驱动选账号）：方案编制/修订用哪个模型、GLM-5.4 与 GLM-5.3-Flash 各走哪个账号。都只认
 // 约定的取值；非法值入口即停——不静默回落到默认，回落会让运行记录标错模型。账号不传时按当次
-// 模型清单自动选（Start Plan 优先）；清单本身的缺口在下面 selectModels 处理，同样入口即停、
+// 模型清单自动选（Start Plan 优先）；模型清单本身的缺口在下面 selectModels 处理，同样入口即停、
 // 不写 issue。
+// 三个取值常量必须在下面的校验调用之前初始化（校验函数读它们；函数声明提升但 const 有暂时性
+// 死区——2026-12-13 评审 P0-1：显式传参即 ReferenceError 崩溃）。selftest/gen-test.mjs 有结构
+// 断言盯这个顺序。
+const PLAN_MODEL_VALUES: string[] = ["mimo", "glm"];
+const ACCOUNT_VALUES: string[] = ["start", "coding"];
+const ACCOUNT_PRIORITY: string[] = ["start", "coding", "mimo"];
 const planModelProblem = planModelArgCheck(args.planModel);
 if (planModelProblem !== "") {
   return {
@@ -395,17 +414,23 @@ const ROLE_SPECS: Record<ModelRole, { modelId: string; level: string; purpose: s
 
 // 模型分配（essay-common 讨论 44「D12」常态分配 ＋ 讨论 49「D14」/ code-factory#13 清单驱动
 // 选账号）。选账号规则全在 selectModels 等纯函数（进自测）：对每个「模型 × 档位」按账号优先
-// 序取清单里第一个有的（Start Plan → Individual Coding Plan → MiMo Token Plan → 其余账号；
-// Idle plan / Highspeed card 不是替代账号、永不选）；显式账号参数（glm54Account /
-// flashAccount）是人工后备，指定的组合不在清单里照样入口即停。清单里没有 MiMo 时 S3/S5 改走
-// GLM-5.4$max（讨论 49 待拍板第 1 条的推定；不再二次替代）。
+// 序取清单里第一个有的（Start Plan → Individual Coding Plan；MiMo 角色只认 MiMo Token Plan；
+// 其余提供方包括 Idle plan / Highspeed card 一律不是替代账号、永不选——换提供方是用户的决定）；
+// 显式账号参数（glm54Account / flashAccount）是人工后备，指定的组合不在清单里照样入口即停。
+// 清单里没有 MiMo 时 S3/S5 改走 GLM-5.4$max（讨论 49 待拍板第 1 条的推定；不再二次替代）。
 // - 方案编制（S3）与方案修订（S5）：planModel=mimo（默认）或 glm。要素核对与方案评审是裁决
 //   位（错了没有下游兜底），模型不换，只换账号。
+// 可自动选的账号按角色收紧（2026-12-13 评审 P1-2）：GLM/Flash 各行只认 Start Plan 与
+// Individual Coding Plan；MiMo 角色只认 MiMo Token Plan。没点名的提供方不会被自动选上。
+const ROLE_ALLOWED_KINDS: Record<ModelRole, AccountKind[]> = {
+  planMimo: ["mimo"],
+  planGlm: ["start", "coding"],
+  compose: ["start", "coding"],
+  flash: ["start", "coding"],
+  extract: ["start", "coding"],
+};
 type PlanModelKey = "mimo" | "glm";
 type AccountKey = "start" | "coding";
-const PLAN_MODEL_VALUES: string[] = ["mimo", "glm"];
-const ACCOUNT_VALUES: string[] = ["start", "coding"];
-const ACCOUNT_PRIORITY: string[] = ["start", "coding", "mimo", "other"];
 function planModelArgCheck(raw: unknown): string {
   if (raw === undefined || raw === null || raw === "") return "";
   if (typeof raw !== "string") return "需要是字符串（mimo 或 glm）";
@@ -445,11 +470,13 @@ type AccountPick = { ok: true; row: GenModelRow } | { ok: false; problem: string
 function selectAccountFor(role: ModelRole, rows: GenModelRow[], explicit: AccountKey | null): AccountPick {
   const spec = ROLE_SPECS[role];
   const what = `${spec.modelId}$${spec.level}（${spec.purpose}）`;
+  const allowed = ROLE_ALLOWED_KINDS[role];
   const matching = rows.filter((r) => r.modelId === spec.modelId && r.levels.includes(spec.level));
   const usable = matching.filter((r) => r.disabledReason === "");
-  const candidates = usable.filter((r) => accountKindOf(r) !== "excluded");
+  const candidates = usable.filter((r) => allowed.includes(accountKindOf(r)));
   const levelGap = rows.some((r) => r.modelId === spec.modelId && !r.levels.includes(spec.level));
   const gapNote = levelGap ? `（清单里有 ${spec.modelId}，但没有 ${spec.level} 档）` : "";
+  const allowedNote = role === "planMimo" ? "只认 MiMo Token Plan" : "只认 Start Plan / Individual Coding Plan";
   if (explicit !== null) {
     const hit = candidates.find((r) => accountKindOf(r) === explicit);
     if (hit !== undefined) return { ok: true, row: hit };
@@ -463,8 +490,8 @@ function selectAccountFor(role: ModelRole, rows: GenModelRow[], explicit: Accoun
   if (candidates.length === 0) {
     if (matching.length === 0) return { ok: false, problem: `${what}：清单里没有账号提供它${gapNote}` };
     if (usable.length === 0) return { ok: false, problem: `${what}：清单里只有 disabled 的行，不可用` };
-    const only = usable.filter((r) => accountKindOf(r) === "excluded").map(accountLabelOf);
-    return { ok: false, problem: `${what}：只有 ${only.join("、")} 提供，它们不是替代账号` };
+    const only = usable.map(accountLabelOf);
+    return { ok: false, problem: `${what}：只有 ${only.join("、")} 提供，它们不是替代账号（本工作流${allowedNote}）` };
   }
   const sorted = [...candidates].sort((a, b) => ACCOUNT_PRIORITY.indexOf(accountKindOf(a)) - ACCOUNT_PRIORITY.indexOf(accountKindOf(b)));
   return { ok: true, row: sorted[0] };
@@ -528,7 +555,7 @@ function selectModels(rows: GenModelRow[], opts: SelectModelsOpts): SelectModels
     } else if (planGlm.ok) {
       planRow = planGlm.row;
       planKind = "glm";
-      notes.push(`清单里没有 mimo-v2.6-pro$enabled，S3/S5 改走 ${chosenId(planGlm.row, "planGlm")}`);
+      notes.push(`清单里没有可用的 mimo-v2.6-pro$enabled，S3/S5 改走 ${chosenId(planGlm.row, "planGlm")}`);
     } else {
       problems.push(`S3 方案编制 / S5 方案修订：清单里既没有 mimo-v2.6-pro$enabled，也没有 GLM-5.4$max（${planMimo.problem}；${planGlm.problem}）`);
     }
@@ -572,22 +599,22 @@ if (!picked.ok) {
   };
 }
 const SEL = picked.sel;
-function refOf(role: ModelRole, id: string): ModelRef {
-  const r = GEN_REFS[role][id];
+// 选型结果 → 两张表的接线（进自测）：genRefOf 从生成表取模型引用（缺键即抛，入口检查保证
+// 走不到）；signatureIdsOf 是署名表，与选型结果同源——署名不可能与实际模型对不上。
+function genRefOf<T>(table: Record<ModelRole, Record<string, T | undefined>>, role: ModelRole, id: string): T {
+  const r = table[role][id];
   if (r === undefined) throw new Error(`generated-models 缺 ${role} / ${id}`);
   return r;
 }
-const MODELS = {
-  plan: SEL.plan.id,
-  compose: SEL.compose.id,
-  flash: SEL.flash.id,
-  extract: SEL.extract.id,
-};
+function signatureIdsOf(sel: ResolvedSelection): { plan: string; compose: string; flash: string; extract: string } {
+  return { plan: sel.plan.id, compose: sel.compose.id, flash: sel.flash.id, extract: sel.extract.id };
+}
+const MODELS = signatureIdsOf(SEL);
 const MREF = {
-  plan: refOf(SEL.plan.role, SEL.plan.id),
-  compose: refOf("compose", SEL.compose.id),
-  flash: refOf("flash", SEL.flash.id),
-  extract: refOf("extract", SEL.extract.id),
+  plan: genRefOf(GEN_REFS, SEL.plan.role, SEL.plan.id),
+  compose: genRefOf(GEN_REFS, "compose", SEL.compose.id),
+  flash: genRefOf(GEN_REFS, "flash", SEL.flash.id),
+  extract: genRefOf(GEN_REFS, "extract", SEL.extract.id),
 };
 
 // 不带 For 后缀的是脚本里实际调用的包装，读上面解析好的两张表。

@@ -154,10 +154,11 @@ const NAMES = [
   "parseIssueList",
   "issueUrlOfOutput",
   // v0.7（essay-common 讨论 49「D14」/ code-factory#13）：清单驱动选账号。GEN_REFS 含
-  // model() 调用、MODELS/MREF 是运行期解析表，都不进 snippet；选账号规则全是纯函数、全进。
+  // model() 调用、MODELS/MREF 是运行期解析表，都不进 snippet；选账号规则与接线是纯函数、全进。
   "GenModelRow",
   "ModelRole",
   "ROLE_SPECS",
+  "ROLE_ALLOWED_KINDS",
   "PlanModelKey",
   "AccountKey",
   "PLAN_MODEL_VALUES",
@@ -179,6 +180,8 @@ const NAMES = [
   "SelectModelsResult",
   "chosenOf",
   "selectModels",
+  "genRefOf",
+  "signatureIdsOf",
 ];
 
 // snippet 禁用的 facade 成员（EvalWorkflowSnippet 里它们不存在，见 SKILL.md §16.6）。

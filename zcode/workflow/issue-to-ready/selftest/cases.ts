@@ -1005,7 +1005,8 @@ isTrue("账号参数 校验与显式取值口径一致", ACCOUNT_VALUES.every((v
 // ① 2026-12-13 清单下默认选型与 main@c3fdc13 的默认行为逐项一致（验收 1）；② Start Plan 有
 // Flash 就自动切过去、署名跟走（验收 2）；③ 清单缺用到的模型入口即停、写明缺什么（验收 3）；
 // ④ 清单无 MiMo 时 S3/S5 改走 GLM-5.4$max（讨论 49 待拍板第 1 条的推定）；⑤ 显式账号不在
-// 清单里照样停；Idle plan / Highspeed card 不是替代账号、永不选。
+// 清单里照样停；⑥ 候选账号收窄（评审 P1-2）：GLM/Flash 只认 Start Plan 与 Individual
+// Coding Plan、MiMo 角色只认 MiMo Token Plan，没点名的提供方（含 Idle/Highspeed）永不自动选。
 function invRow(providerId: string, modelId: string, providerLabel: string, levels: string[], disabledReason = ""): GenModelRow {
   return { providerId, modelId, providerLabel, levels, disabledReason };
 }
@@ -1146,15 +1147,67 @@ eq("accountKindOf/Individual Coding Plan", accountKindOf(invRow("account:bigmode
 eq("accountKindOf/MiMo Token Plan", accountKindOf(invRow("xiaomi-mimo-token-plan", "mimo-v2.6-pro", "MiMo Token Plan", ["enabled"])), "mimo");
 eq("accountKindOf/Idle plan 是 excluded", accountKindOf(invRow("account:bigmodel-idle-plan", "GLM-5.3", "BigModel Idle plan", ["low"])), "excluded");
 eq("accountKindOf/Highspeed card 是 excluded", accountKindOf(invRow("account:bigmodel-highspeed-card", "GLM-5.3", "BigModel Highspeed card", ["low"])), "excluded");
-eq("accountKindOf/其余账号是 other（兜底候选）", accountKindOf(invRow("account:bigmodel-team-coding-plan", "GLM-5.4", "BigModel Team Coding Plan", ["low"])), "other");
+eq("accountKindOf/没点名的提供方是 other（不自动选）", accountKindOf(invRow("account:bigmodel-team-coding-plan", "GLM-5.4", "BigModel Team Coding Plan", ["low"])), "other");
 eq("chosenId/拼 id 含档位", chosenId(invRow("account:bigmodel-start-plan", "GLM-5.4", "Start Plan", ["high"]), "compose"), "account:bigmodel-start-plan/GLM-5.4$high");
-eq("ACCOUNT_PRIORITY/Start → Coding → MiMo → 其余", ACCOUNT_PRIORITY, ["start", "coding", "mimo", "other"]);
+eq("ACCOUNT_PRIORITY/Start → Coding → MiMo", ACCOUNT_PRIORITY, ["start", "coding", "mimo"]);
+eq(
+  "ROLE_ALLOWED_KINDS/GLM 与 Flash 只认两个大模型账号，MiMo 角色只认 MiMo Token Plan",
+  Object.entries(ROLE_ALLOWED_KINDS).map(([r, ks]) => [r, ks]),
+  [
+    ["planMimo", ["mimo"]],
+    ["planGlm", ["start", "coding"]],
+    ["compose", ["start", "coding"]],
+    ["flash", ["start", "coding"]],
+    ["extract", ["start", "coding"]],
+  ],
+);
+// 没点名的提供方不会被自动选上（2026-12-13 评审 P1-2：换提供方是用户的决定）
 const L_OTHER_ONLY: GenModelRow[] = [
   invRow("account:bigmodel-team-coding-plan", "GLM-5.4", "BigModel Team Coding Plan", ["high", "max"]),
   invRow("account:bigmodel-individual-coding-plan", "GLM-5.3-Flash", "BigModel Individual Coding Plan", ["low", "high"]),
 ];
 const selOt = selectModels(L_OTHER_ONLY, DEF_OPTS);
-isTrue("只有 other 账号有 GLM-5.4/兜底选上", selOt.ok && selOt.sel.compose.id === "account:bigmodel-team-coding-plan/GLM-5.4$high", "未知账号是最后候选，不算缺口");
+isTrue("只有没点名的提供方有 GLM-5.4/入口即停（P1-2 收窄）", !selOt.ok, "不自动换提供方");
+if (!selOt.ok) {
+  isTrue("没点名的提供方/报错点名它并写明只认哪些账号", selOt.problems.some((p) => p.includes("Team Coding Plan") && p.includes("不是替代账号") && p.includes("只认 Start Plan / Individual Coding Plan")), "要写明为什么不选");
+}
+const L_MIMO_KIND_ONLY: GenModelRow[] = [
+  invRow("account:bigmodel-start-plan", "GLM-5.4", "Start Plan", ["low", "high", "max"]),
+  invRow("account:bigmodel-individual-coding-plan", "GLM-5.3-Flash", "BigModel Individual Coding Plan", ["low", "high"]),
+  invRow("account:bigmodel-team-coding-plan", "mimo-v2.6-pro", "BigModel Team Coding Plan", ["disabled", "enabled"]),
+];
+const selMk = selectModels(L_MIMO_KIND_ONLY, DEF_OPTS);
+isTrue("mimo-v2.6-pro 只在没点名的提供方/不算 MiMo 在场（走 GLM-5.4）", selMk.ok && selMk.sel.plan.kind === "glm", "MiMo 角色只认 MiMo Token Plan");
+const L_GLM_ON_MIMO: GenModelRow[] = [
+  invRow("xiaomi-mimo-token-plan", "GLM-5.4", "MiMo Token Plan", ["high", "max"]),
+  invRow("account:bigmodel-individual-coding-plan", "GLM-5.3-Flash", "BigModel Individual Coding Plan", ["low", "high"]),
+];
+const selGm = selectModels(L_GLM_ON_MIMO, DEF_OPTS);
+isTrue("GLM-5.4 只在 MiMo Token Plan/入口即停（GLM 行只认两个大模型账号）", !selGm.ok, "不自动换提供方");
+// 接线纯函数（2026-12-13 评审防回归 #2）：选型结果 → 署名表 / 模型引用表
+const fakeRefs: Record<ModelRole, Record<string, string | undefined>> = {
+  planMimo: { "xiaomi-mimo-token-plan/mimo-v2.6-pro$enabled": "REF-mimo" },
+  planGlm: {},
+  compose: { "account:bigmodel-start-plan/GLM-5.4$high": "REF-compose" },
+  flash: {},
+  extract: {},
+};
+eq("genRefOf/取到表里的引用", genRefOf(fakeRefs, "compose", "account:bigmodel-start-plan/GLM-5.4$high"), "REF-compose");
+isTrue(
+  "genRefOf/缺键抛错并点名角色与 id",
+  (() => {
+    try {
+      genRefOf(fakeRefs, "flash", "account:bigmodel-individual-coding-plan/GLM-5.3-Flash$high");
+      return false;
+    } catch (e) {
+      return String(e).includes("flash") && String(e).includes("GLM-5.3-Flash$high");
+    }
+  })(),
+  "生成表缺键必须炸在接线上，不能静默用错模型",
+);
+if (sel1213.ok) {
+  eq("signatureIdsOf/署名表与选型结果同源", signatureIdsOf(sel1213.sel), { plan: MIMO_ID, compose: START_HIGH, flash: CODING_FLASH_HIGH, extract: CODING_FLASH_LOW });
+}
 
 // ────────────────────────── 汇总 ──────────────────────────
 log(`selftest：${passed + failed} 个断言，${passed} 过，${failed} 败`);
