@@ -13,6 +13,7 @@
 | workflow | 用途 | 状态 |
 | --- | --- | --- |
 | [`issue-to-ready`](./issue-to-ready/README.md) | 把 GitHub issue 按仓库协作规范的状态机从任意合法状态推进到 `status:ready` | v0.3（按第 1 轮独立检查第 2 次尝试修订；v0.2 已编译通过并实跑一次，v0.3 待编译实跑；实跑前自测见其 [selftest/](./issue-to-ready/selftest/README.md)） |
+| [`ready-to-merged`](./ready-to-merged/README.md) | 把一个 `status:ready` 的 issue 从施工推进到「可合并」（S8–S15；合并由维护者执行） | v0.1（脚本与自测已入库、静态检查通过；未经工作流编译器编译、未实跑；自测见其 [selftest/](./ready-to-merged/selftest/README.md)） |
 
 ## 记录放哪
 
