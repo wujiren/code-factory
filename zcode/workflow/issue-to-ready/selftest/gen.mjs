@@ -182,6 +182,13 @@ const NAMES = [
   "selectModels",
   "genRefOf",
   "signatureIdsOf",
+  // v0.8（essay-common 讨论 49「D14」拍板 / code-factory#17）：跨模型替代 Flash→MiMo
+  "FlashModelKey",
+  "FLASH_MODEL_VALUES",
+  "flashModelArgCheck",
+  "flashModelKeyOf",
+  "FlashRowsPick",
+  "selectFlashRows",
 ];
 
 // snippet 禁用的 facade 成员（EvalWorkflowSnippet 里它们不存在，见 SKILL.md §16.6）。

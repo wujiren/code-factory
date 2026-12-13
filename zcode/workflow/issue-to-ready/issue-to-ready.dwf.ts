@@ -30,11 +30,27 @@ args:
     type: string
     required: false
     description: GLM-5.3-Flash 各行走哪个账号。作用于 S0 意图整理与核对、task/chore/docs 的正文编制、S2 复现、S6 gate 与 verdict 降级提取。start 等于 Start Plan；coding 等于 Individual Coding Plan。只认这两个值且区分大小写，其余值入口即停、不写 issue；不传或传空串按当次模型清单自动选（Start Plan 优先，其次 Individual Coding Plan）。显式指定的组合不在清单里，照样入口即停。作人工后备：停跑后换账号重启用。
+  flashModel:
+    type: string
+    required: false
+    description: GLM-5.3-Flash 各行用什么模型。flash 等于 GLM-5.3-Flash 且显式钉住（清单缺 Flash 即停，不替代）；mimo 等于强制全部 Flash 行（含 verdict 降级提取）走 mimo-v2.6-pro$enabled。只认这两个值且区分大小写，其余值入口即停、不写 issue；不传或传空串＝自动：当次模型清单有 GLM-5.3-Flash 就用它，缺 Flash 时 Flash 全行自动改走 mimo-v2.6-pro$enabled 并在日志写明（Flash 与 MiMo 双缺入口即停；替代后不再二次替代）。
 */
 
 // ============================================================================
 // issue-to-ready v0.7 —— 把一个 GitHub issue 按状态机推进到 status:ready
 // 设计源：wujiren/essay-common discussion #18（方案与详细配置，10 节）
+//
+// v0.8 增量（跨模型替代 Flash→MiMo，essay-common 讨论 49「D14」拍板评论 20359628 /
+// code-factory#17）：
+// - 新增启动参数 flashModel（flash／mimo；不传＝自动）：清单缺 GLM-5.3-Flash 时 Flash 全行
+//   （含 verdict 降级提取）自动改走 mimo-v2.6-pro$enabled 并留痕；flashModel=mimo 强制走
+//   MiMo（应急与对照实测）；flashModel=flash 显式钉住不换，缺 Flash 即停；Flash 与 MiMo
+//   双缺入口即停。替代后不再二次替代。与 v0.7 的「清单无 MiMo → S3/S5 走 GLM-5.4$max」
+//   同构（替代矩阵：Flash 全部换 MiMo；GLM-5.4 无替代，裁决位停跑等人不降档）。
+// - 档位映射：Flash$high 与 Flash$low 都映射 MiMo$enabled（MiMo 无 low 档，verdict 提取
+//   升档、成本与时延上升，署名与日志如实标注）。
+// - 显式账号参数落空（显式 flashAccount 的组合不在清单里）仍入口即停，不做替代——显式
+//   指定是人工后备，落空要人看一眼。
 //
 // v0.7 增量（模型表按当次清单生成，essay-common 讨论 49「D14」/ code-factory#13）：
 // - 模型字面量不再写死：gen-models.mjs 按当次 ListModels 清单生成脚本副本的模型表区块
@@ -46,7 +62,7 @@ args:
 //   issue；清单无 MiMo 时 S3/S5 自动改走 GLM-5.4$max 并留痕（不再二次替代）。
 // - 三个启动参数：planModel（默认 mimo）、glm54Account、flashAccount（GLM-5.3-Flash 各行）。
 //   账号不传＝按当次清单自动选（Start Plan 优先），显式指定作人工后备，指定的组合不在清单里
-//   照样入口即停。
+//   照样入口即停。（v0.8 起另有 flashModel，见上。）
 //
 // v0.6 增量（模型分配，essay-common 讨论 44「D12」；默认值由维护者 2026-12-12 定）：
 // - S3 方案编制与 S5 方案修订默认改用 MiMo（mimo-v2.6-pro$enabled）。评审位的错没有下游
@@ -303,17 +319,19 @@ if (issueNum <= 0) {
 }
 const issueRef = String(issueNum);
 
-// 模型分配的三个参数（essay-common 讨论 44「D12」常态分配 + 讨论 49「D14」/ code-factory#13
-// 清单驱动选账号）：方案编制/修订用哪个模型、GLM-5.4 与 GLM-5.3-Flash 各走哪个账号。都只认
+// 模型分配的四个参数（essay-common 讨论 44「D12」常态分配 + 讨论 49「D14」/ code-factory#13
+// 清单驱动选账号 + code-factory#17 跨模型替代）：方案编制/修订用哪个模型、GLM-5.4 与
+// GLM-5.3-Flash 各走哪个账号、GLM-5.3-Flash 各行用什么模型（缺 Flash 时换不换 MiMo）。都只认
 // 约定的取值；非法值入口即停——不静默回落到默认，回落会让运行记录标错模型。账号不传时按当次
-// 模型清单自动选（Start Plan 优先）；模型清单本身的缺口在下面 selectModels 处理，同样入口即停、
-// 不写 issue。
-// 三个取值常量必须在下面的校验调用之前初始化（校验函数读它们；函数声明提升但 const 有暂时性
+// 模型清单自动选（Start Plan 优先）；模型清单本身的缺口与替代在下面 selectModels 处理，同样
+// 入口即停、不写 issue。
+// 取值常量必须在下面的校验调用之前初始化（校验函数读它们；函数声明提升但 const 有暂时性
 // 死区——2026-12-13 评审 P0-1：显式传参即 ReferenceError 崩溃）。selftest/gen-test.mjs 有结构
 // 断言盯这个顺序。
 const PLAN_MODEL_VALUES: string[] = ["mimo", "glm"];
 const ACCOUNT_VALUES: string[] = ["start", "coding"];
 const ACCOUNT_PRIORITY: string[] = ["start", "coding", "mimo"];
+const FLASH_MODEL_VALUES: string[] = ["flash", "mimo"];
 const planModelProblem = planModelArgCheck(args.planModel);
 if (planModelProblem !== "") {
   return {
@@ -351,6 +369,19 @@ if (flashProblem !== "") {
     notCovered: [],
   };
 }
+const flashModelProblem = flashModelArgCheck(args.flashModel);
+if (flashModelProblem !== "") {
+  return {
+    conclusion: `参数不合法：flashModel ${flashModelProblem}。`,
+    issue: -1,
+    repo,
+    stopped: true,
+    reason: `args.flashModel 不合法：${String(args.flashModel)}（只认 flash / mimo，区分大小写）`,
+    verified: [],
+    notCovered: [],
+  };
+}
+const flashModelKey = flashModelKeyOf(args.flashModel);
 
 const checkoutArg = args.checkout;
 const checkout = typeof checkoutArg === "string" && checkoutArg.trim() !== "" ? checkoutArg.trim() : "";
@@ -420,6 +451,9 @@ const ROLE_SPECS: Record<ModelRole, { modelId: string; level: string; purpose: s
 // 清单里没有 MiMo 时 S3/S5 改走 GLM-5.4$max（讨论 49 待拍板第 1 条已拍板走 GLM-5.4；不再二次替代）。
 // - 方案编制（S3）与方案修订（S5）：planModel=mimo（默认）或 glm。要素核对与方案评审是裁决
 //   位（错了没有下游兜底），模型不换，只换账号。
+// - 跨模型替代（v0.8，code-factory#17）：清单缺 GLM-5.3-Flash 时 Flash 全行（含 verdict 提取）
+//   自动改走 mimo-v2.6-pro$enabled 并留痕（flashModel 可钉住不换或强制走 MiMo，见 selectFlashRows）；
+//   GLM-5.4 无模型替代——裁决位不降档，停跑等人（替代矩阵见讨论 49 评论 20344151）。
 // 可自动选的账号按角色收紧（2026-12-13 评审 P1-2）：GLM/Flash 各行只认 Start Plan 与
 // Individual Coding Plan；MiMo 角色只认 MiMo Token Plan。没点名的提供方不会被自动选上。
 const ROLE_ALLOWED_KINDS: Record<ModelRole, AccountKind[]> = {
@@ -431,6 +465,10 @@ const ROLE_ALLOWED_KINDS: Record<ModelRole, AccountKind[]> = {
 };
 type PlanModelKey = "mimo" | "glm";
 type AccountKey = "start" | "coding";
+// flashModel 的内部键（v0.8，code-factory#17）：auto＝不传时的默认——清单有 GLM-5.3-Flash
+// 就用它、缺 Flash 自动改走 MiMo；flash＝显式钉住不换（缺 Flash 即停）；mimo＝强制走 MiMo。
+// 参数面只收 flash / mimo 两值（auto 不是合法入参，它只是「不传」的内部形态）。
+type FlashModelKey = "auto" | "flash" | "mimo";
 function planModelArgCheck(raw: unknown): string {
   if (raw === undefined || raw === null || raw === "") return "";
   if (typeof raw !== "string") return "需要是字符串（mimo 或 glm）";
@@ -439,6 +477,15 @@ function planModelArgCheck(raw: unknown): string {
 }
 function planModelKeyOf(raw: unknown): PlanModelKey {
   return raw === "glm" ? "glm" : "mimo";
+}
+function flashModelArgCheck(raw: unknown): string {
+  if (raw === undefined || raw === null || raw === "") return "";
+  if (typeof raw !== "string") return "需要是字符串（flash 或 mimo）";
+  if (FLASH_MODEL_VALUES.includes(raw)) return "";
+  return `不认识「${raw}」（只认 flash / mimo，区分大小写）`;
+}
+function flashModelKeyOf(raw: unknown): FlashModelKey {
+  return raw === "mimo" ? "mimo" : raw === "flash" ? "flash" : "auto";
 }
 function accountArgCheck(raw: unknown): string {
   if (raw === undefined || raw === null || raw === "") return "";
@@ -466,7 +513,10 @@ function chosenId(row: GenModelRow, role: ModelRole): string {
 function accountLabelOf(row: GenModelRow): string {
   return row.providerLabel === "" ? row.providerId : row.providerLabel;
 }
-type AccountPick = { ok: true; row: GenModelRow } | { ok: false; problem: string };
+// gap=true 的失败是「模型整体不可用」（清单没这模型／没这档／只有 disabled 行／只有非替代
+// 账号）——auto 模式下可触发跨模型替代；gap=false 只有「显式指定的账号在清单里没有它」一种
+// （显式 pin 落空要人看一眼，不做替代，v0.8）。
+type AccountPick = { ok: true; row: GenModelRow } | { ok: false; problem: string; gap: boolean };
 function selectAccountFor(role: ModelRole, rows: GenModelRow[], explicit: AccountKey | null): AccountPick {
   const spec = ROLE_SPECS[role];
   const what = `${spec.modelId}$${spec.level}（${spec.purpose}）`;
@@ -480,18 +530,19 @@ function selectAccountFor(role: ModelRole, rows: GenModelRow[], explicit: Accoun
   if (explicit !== null) {
     const hit = candidates.find((r) => accountKindOf(r) === explicit);
     if (hit !== undefined) return { ok: true, row: hit };
-    if (matching.length === 0) return { ok: false, problem: `${what}：清单里没有账号提供它${gapNote}` };
-    if (usable.length === 0) return { ok: false, problem: `${what}：清单里只有 disabled 的行，不可用` };
+    if (matching.length === 0) return { ok: false, problem: `${what}：清单里没有账号提供它${gapNote}`, gap: true };
+    if (usable.length === 0) return { ok: false, problem: `${what}：清单里只有 disabled 的行，不可用`, gap: true };
     return {
       ok: false,
       problem: `${what}：显式指定的账号（${explicit === "start" ? "Start Plan" : "Individual Coding Plan"}）在清单里没有它（显式指定的组合不在清单里，入口即停）`,
+      gap: false,
     };
   }
   if (candidates.length === 0) {
-    if (matching.length === 0) return { ok: false, problem: `${what}：清单里没有账号提供它${gapNote}` };
-    if (usable.length === 0) return { ok: false, problem: `${what}：清单里只有 disabled 的行，不可用` };
+    if (matching.length === 0) return { ok: false, problem: `${what}：清单里没有账号提供它${gapNote}`, gap: true };
+    if (usable.length === 0) return { ok: false, problem: `${what}：清单里只有 disabled 的行，不可用`, gap: true };
     const only = usable.map(accountLabelOf);
-    return { ok: false, problem: `${what}：只有 ${only.join("、")} 提供，它们不是替代账号（本工作流${allowedNote}）` };
+    return { ok: false, problem: `${what}：只有 ${only.join("、")} 提供，它们不是替代账号（本工作流${allowedNote}）`, gap: true };
   }
   const sorted = [...candidates].sort((a, b) => ACCOUNT_PRIORITY.indexOf(accountKindOf(a)) - ACCOUNT_PRIORITY.indexOf(accountKindOf(b)));
   return { ok: true, row: sorted[0] };
@@ -514,6 +565,7 @@ interface SelectModelsOpts {
   plan: PlanModelKey;
   glm54Acct: AccountKey | null;
   flashAcct: AccountKey | null;
+  flashModel: FlashModelKey;
 }
 type SelectModelsResult = { ok: true; sel: ResolvedSelection } | { ok: false; problems: string[] };
 function chosenOf(row: GenModelRow, role: ModelRole): ChosenModel {
@@ -523,6 +575,49 @@ function chosenOf(row: GenModelRow, role: ModelRole): ChosenModel {
     modelId: row.modelId,
     level: ROLE_SPECS[role].level,
     id: chosenId(row, role),
+  };
+}
+// Flash 全行（flash 与 extract 两个角色）的选取与跨模型替代（v0.8，code-factory#17，替代
+// 矩阵「统一一个开关，全部 Flash 行同改」）：要么都在 GLM-5.3-Flash 上，要么一起改走
+// mimo-v2.6-pro$enabled，不混着来。替代目标复用 planMimo 角色（同一字面量、同一生成表键），
+// 档位映射 Flash$high／Flash$low 都映射 MiMo$enabled——MiMo 无 low 档，verdict 提取升档、
+// 成本与时延上升，留痕与署名如实。替代后不再二次替代。
+type FlashRowsPick = { ok: true; flash: ChosenModel; extract: ChosenModel; substituted: boolean; notes: string[] } | { ok: false; problems: string[] };
+function selectFlashRows(rows: GenModelRow[], opts: SelectModelsOpts): FlashRowsPick {
+  const subPick = selectAccountFor("planMimo", rows, null);
+  const jumpNote = "verdict 降级提取档位从 Flash$low 升为 MiMo$enabled（MiMo 无 low 档），成本与时延上升";
+  if (opts.flashModel === "mimo") {
+    if (!subPick.ok) return { ok: false, problems: [`Flash 各行（flashModel=mimo 强制走 MiMo）：${subPick.problem}`] };
+    const notes = [`flashModel=mimo：Flash 全行（含 verdict 降级提取）强制走 ${chosenId(subPick.row, "planMimo")}`, jumpNote];
+    if (opts.flashAcct !== null) notes.push("flashModel=mimo 时 flashAccount 不生效（MiMo 角色只认 MiMo Token Plan）");
+    return { ok: true, flash: chosenOf(subPick.row, "planMimo"), extract: chosenOf(subPick.row, "planMimo"), substituted: true, notes };
+  }
+  const flash = selectAccountFor("flash", rows, opts.flashAcct);
+  const extract = selectAccountFor("extract", rows, opts.flashAcct);
+  if (flash.ok && extract.ok) {
+    return { ok: true, flash: chosenOf(flash.row, "flash"), extract: chosenOf(extract.row, "extract"), substituted: false, notes: [] };
+  }
+  const failures = [
+    ...(flash.ok ? [] : [{ problem: flash.problem, gap: flash.gap }]),
+    ...(extract.ok ? [] : [{ problem: extract.problem, gap: extract.gap }]),
+  ];
+  const pinOrFail = opts.flashModel === "flash" || failures.some((f) => !f.gap);
+  if (pinOrFail) {
+    const pinned = opts.flashModel === "flash" ? ["flashModel=flash 显式钉住不替代——缺 GLM-5.3-Flash 即停"] : [];
+    return { ok: false, problems: [...pinned, ...failures.map((f) => f.problem)] };
+  }
+  if (!subPick.ok) {
+    return {
+      ok: false,
+      problems: [...failures.map((f) => f.problem), `Flash 各行的替代模型 mimo-v2.6-pro$enabled 也不可用（${subPick.problem}）`],
+    };
+  }
+  return {
+    ok: true,
+    flash: chosenOf(subPick.row, "planMimo"),
+    extract: chosenOf(subPick.row, "planMimo"),
+    substituted: true,
+    notes: [`清单里没有可用的 GLM-5.3-Flash，Flash 全行（含 verdict 降级提取）改走 ${chosenId(subPick.row, "planMimo")}`, jumpNote],
   };
 }
 function selectModels(rows: GenModelRow[], opts: SelectModelsOpts): SelectModelsResult {
@@ -535,8 +630,7 @@ function selectModels(rows: GenModelRow[], opts: SelectModelsOpts): SelectModels
   const problems: string[] = [];
   const notes: string[] = [];
   const compose = selectAccountFor("compose", rows, opts.glm54Acct);
-  const flash = selectAccountFor("flash", rows, opts.flashAcct);
-  const extract = selectAccountFor("extract", rows, opts.flashAcct);
+  const flashRows = selectFlashRows(rows, opts);
   const planGlm = selectAccountFor("planGlm", rows, opts.glm54Acct);
   let planRow: GenModelRow | null = null;
   let planKind: PlanModelKey = "mimo";
@@ -561,9 +655,8 @@ function selectModels(rows: GenModelRow[], opts: SelectModelsOpts): SelectModels
     }
   }
   if (!compose.ok) problems.push(compose.problem);
-  if (!flash.ok) problems.push(flash.problem);
-  if (!extract.ok) problems.push(extract.problem);
-  if (problems.length > 0 || planRow === null || !compose.ok || !flash.ok || !extract.ok) {
+  if (!flashRows.ok) problems.push(...flashRows.problems);
+  if (problems.length > 0 || planRow === null || !compose.ok || !flashRows.ok) {
     return { ok: false, problems };
   }
   return {
@@ -571,9 +664,9 @@ function selectModels(rows: GenModelRow[], opts: SelectModelsOpts): SelectModels
     sel: {
       plan: { ...chosenOf(planRow, planKind === "mimo" ? "planMimo" : "planGlm"), kind: planKind },
       compose: chosenOf(compose.row, "compose"),
-      flash: chosenOf(flash.row, "flash"),
-      extract: chosenOf(extract.row, "extract"),
-      notes,
+      flash: flashRows.flash,
+      extract: flashRows.extract,
+      notes: [...notes, ...flashRows.notes],
     },
   };
 }
@@ -586,6 +679,7 @@ const picked = selectModels(GEN_INVENTORY, {
   plan: planModelKey,
   glm54Acct: explicitAccountOf(args.glm54Account),
   flashAcct: explicitAccountOf(args.flashAccount),
+  flashModel: flashModelKey,
 });
 if (!picked.ok) {
   return {
@@ -613,8 +707,9 @@ const MODELS = signatureIdsOf(SEL);
 const MREF = {
   plan: genRefOf(GEN_REFS, SEL.plan.role, SEL.plan.id),
   compose: genRefOf(GEN_REFS, "compose", SEL.compose.id),
-  flash: genRefOf(GEN_REFS, "flash", SEL.flash.id),
-  extract: genRefOf(GEN_REFS, "extract", SEL.extract.id),
+  // flash/extract 走 SEL.*.role：跨模型替代（v0.8）时它们落在 planMimo 键上（同一字面量）
+  flash: genRefOf(GEN_REFS, SEL.flash.role, SEL.flash.id),
+  extract: genRefOf(GEN_REFS, SEL.extract.role, SEL.extract.id),
 };
 
 // 不带 For 后缀的是脚本里实际调用的包装，读上面解析好的两张表。
@@ -644,7 +739,7 @@ function bodyWriterModelId(issueType: string): string {
 for (const note of SEL.notes) log(note);
 log(`方案编制/修订模型：planModel=${planModelKey}${SEL.plan.kind !== planModelKey ? `（清单无 MiMo，实际 ${SEL.plan.kind}）` : ""} → ${MODELS.plan}`);
 log(`要素核对/评审/正文编制模型：${MODELS.compose}`);
-log(`Flash 各行（S0/S1轻/S2/S6）：${MODELS.flash}；verdict 提取：${MODELS.extract}`);
+log(`Flash 各行（S0/S1轻/S2/S6）：flashModel=${flashModelKey}${SEL.flash.role === "planMimo" ? "（MiMo 替代）" : ""} → ${MODELS.flash}；verdict 提取：${MODELS.extract}`);
 
 const REVIEW_CAP = 5;
 const GATE_BACKTO_CAP = 2;
