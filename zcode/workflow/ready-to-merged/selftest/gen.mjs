@@ -33,6 +33,12 @@ const NAMES = [
   "Finding",
   "CiRun",
   "CiAction",
+  "FieldNeed",
+  "MarkedPayload",
+  "PrData",
+  "PrHit",
+  "DiffEntry",
+  "WorktreeEntry",
   "MoveStatusResult",
   "ResumePlan",
   "GenModelRow",
@@ -177,6 +183,135 @@ const NAMES = [
 // snippet 禁用的 facade 成员（EvalWorkflowSnippet 里它们不存在，见 SKILL.md §16.6）。
 const FORBIDDEN = [/\bagent\s*\(/, /\bphase\s*\(/, /\breport\s*\(/, /\bhole\s*\(/, /\bartifact\s*\./];
 
+// 把一行代码里的字符串 / 模板字面量 / 正则字面量 / 注释抹成空格，只留代码骨架，并返回骨架的
+// 括号深度变化。朴素计数在这里不成立：正则里的括号不必成对（如 /\bit\.fails\(/、/(\(|:)/），
+// 直接数会把深度顶高、让声明一直吞到文件末尾（把 agent / phase / report 带进 snippet）。
+// 模板里的 ${…} 是代码：进入时计一个 {，遇到配对的 } 回到模板。
+function blankNonCode(line, st) {
+  let out = "";
+  let i = 0;
+  while (i < line.length) {
+    const ch = line[i];
+    const next = line[i + 1];
+    if (st.state === "lineComment") {
+      out += " ";
+      i += 1;
+      continue;
+    }
+    if (st.state === "blockComment") {
+      if (ch === "*" && next === "/") {
+        st.state = "code";
+        out += "  ";
+        i += 2;
+        continue;
+      }
+      out += " ";
+      i += 1;
+      continue;
+    }
+    if (st.state === "sq" || st.state === "dq") {
+      if (ch === "\\") {
+        out += "  ";
+        i += 2;
+        continue;
+      }
+      if ((st.state === "sq" && ch === "'") || (st.state === "dq" && ch === '"')) st.state = "code";
+      out += " ";
+      i += 1;
+      continue;
+    }
+    if (st.state === "tpl") {
+      if (ch === "\\") {
+        out += "  ";
+        i += 2;
+        continue;
+      }
+      if (ch === "`") st.state = "code";
+      else if (ch === "$" && next === "{") {
+        st.state = "code";
+        st.tpl.push(st.depth + 1);
+        out += " {";
+        st.depth += 1;
+        i += 2;
+        continue;
+      }
+      out += " ";
+      i += 1;
+      continue;
+    }
+    if (st.state === "regex") {
+      if (ch === "\\") {
+        out += "  ";
+        i += 2;
+        continue;
+      }
+      if (ch === "[") st.cls = true;
+      else if (ch === "]") st.cls = false;
+      else if (ch === "/" && !st.cls) st.state = "code";
+      out += " ";
+      i += 1;
+      continue;
+    }
+    // code
+    if (ch === "/" && next === "/") {
+      st.state = "lineComment";
+      out += "  ";
+      i += 2;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      st.state = "blockComment";
+      out += "  ";
+      i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      st.state = "sq";
+      out += " ";
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      st.state = "dq";
+      out += " ";
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      st.state = "tpl";
+      out += " ";
+      i += 1;
+      continue;
+    }
+    if (ch === "/") {
+      // 前一个有效字符决定是正则还是除法
+      const prev = out.trimEnd().slice(-1);
+      const prevWord = /[A-Za-z_$][\w$]*$/.exec(out);
+      const keyword = prevWord !== null && /^(return|typeof|case|in|of|new|delete|void|do|else|yield|await)$/.test(prevWord[0]);
+      if (prev === "" || keyword || "(,=:[!&|?{};+-*%<>~^".includes(prev)) {
+        st.state = "regex";
+        st.cls = false;
+        out += " ";
+        i += 1;
+        continue;
+      }
+    }
+    if (ch === "{" || ch === "(" || ch === "[") st.depth += 1;
+    else if (ch === "}" || ch === ")" || ch === "]") {
+      if (ch === "}" && st.tpl.length > 0 && st.tpl[st.tpl.length - 1] === st.depth) {
+        st.tpl.pop();
+        st.state = "tpl";
+      }
+      st.depth = st.depth > 0 ? st.depth - 1 : 0;
+    }
+    out += ch;
+    i += 1;
+  }
+  // 行注释到行尾结束；其余状态（模板 / 块注释）可以跨行，保留
+  if (st.state === "lineComment") st.state = "code";
+  return out;
+}
+
 function findDecl(name) {
   const lines = readFileSync(SCRIPT_PATH, "utf8").split("\n");
   const patterns = [
@@ -195,22 +330,16 @@ function findDecl(name) {
     }
   }
   if (start === -1) return null;
-  // 从声明行收集到「括号深度归零且该行以 ; 或 } 结尾」为止。深度计数与结束判定都基于
-  // 剥掉行尾 // 注释后的代码（名单里的声明不在字符串里放「空白 + //」；声明内字符串与正则里的
-  // 括号均成对出现，朴素计数成立）。行尾带注释的单行常量也必须正确终止。
-  let depth = 0;
+  // 收集到「代码骨架的括号深度归零且该行以 ; 或 } 结尾」为止（字符串 / 模板 / 正则 / 注释
+  // 先抹掉再计数，见 blankNonCode）。行尾带注释的单行常量也必须正确终止。
+  const st = { state: "code", depth: 0, tpl: [], cls: false };
   const out = [];
   for (let i = start; i < lines.length; i++) {
     const line = lines[i];
     if (line === undefined) break;
     out.push(line);
-    const code = line.replace(/\s\/\/.*$/, "");
-    for (const ch of code) {
-      if (ch === "{" || ch === "(" || ch === "[") depth += 1;
-      else if (ch === "}" || ch === ")" || ch === "]") depth = depth > 0 ? depth - 1 : 0;
-    }
-    const trimmed = code.trim();
-    if (depth === 0 && (trimmed.endsWith(";") || trimmed.endsWith("}"))) break;
+    const code = blankNonCode(line, st).trim();
+    if (st.state === "code" && st.depth === 0 && (code.endsWith(";") || code.endsWith("}"))) break;
   }
   return out.join("\n");
 }
