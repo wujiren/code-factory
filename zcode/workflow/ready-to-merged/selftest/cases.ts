@@ -59,7 +59,28 @@ function mrow(providerId: string, modelId: string, providerLabel: string, levels
 // ────────────────────────── 第 0 组：常量口径 ──────────────────────────
 eq("const/可施工的issue类型", ALL_TYPES, ["bug", "feature", "task", "chore", "docs"]);
 eq("const/类型到提交type", [TYPE_TO_COMMIT["bug"], TYPE_TO_COMMIT["feature"], TYPE_TO_COMMIT["task"], TYPE_TO_COMMIT["docs"], TYPE_TO_COMMIT["question"]], ["fix", "feat", "chore", "docs", undefined]);
-eq("const/CI替代证据的补跑项", SUPPLEMENT_SCRIPTS, ["test:coverage", "knip"]);
+// CI 替代证据的补跑项按仓定（2026-12-14 逐仓对照 .github/workflows 与根 package.json 的 check 脚本）；
+// 带 paths 过滤的只在改到匹配路径时才跑；改动清单读不到时按改到了处理。
+eq("const/补跑项·essay_to_video", supplementScriptsFor("wujiren/essay_to_video", ["src/a.ts"]), ["test:coverage", "knip"]);
+eq("const/补跑项·essay-product的Quality门禁check都带上了", supplementScriptsFor("wujiren/essay-product", ["packages/web/package.json"]), []);
+eq("const/补跑项·essay-bulk改到embed-kit", supplementScriptsFor("wujiren/essay-bulk", ["embed-kit/x.py"]), ["check:embed-kit"]);
+eq("const/补跑项·essay-bulk改到任意py或它的工作流本身", [supplementScriptsFor("wujiren/essay-bulk", ["colab-parts/a.py"]), supplementScriptsFor("wujiren/essay-bulk", [".github/workflows/embed-kit.yml"])], [["check:embed-kit"], ["check:embed-kit"]]);
+eq("const/补跑项·essay-bulk没改到就不跑", supplementScriptsFor("wujiren/essay-bulk", ["packages/pipeline/src/a.ts", "docs/x.md.py.bak", "embed-kit.md"]), []);
+eq("const/补跑项·改动清单读不到时按改到了处理", supplementScriptsFor("wujiren/essay-bulk", null), ["check:embed-kit"]);
+eq("const/补跑项·没登记的仓库退回点名的两项", supplementScriptsFor("wujiren/other", ["x.ts"]), ["test:coverage", "knip"]);
+// 回归样例（独立检查 P1）：实跑 essay-product 时替代证据评论写「补跑 CI 步骤里有、pnpm check 没带上的门禁」，
+// 却对 CI 另有的 E2E job 只字未提。没覆盖的作业要如实列出来。
+eq(
+  "const/没覆盖的CI作业如实列出",
+  [ciNotSupplementedNote("wujiren/essay-product").includes("E2E flows job"), ciNotSupplementedNote("wujiren/essay_to_video").includes("test:integration"), ciNotSupplementedNote("wujiren/essay-bulk"), ciNotSupplementedNote("wujiren/other")],
+  [true, true, "", ""],
+);
+eq("const/补跑表·空表写明没有可补跑的", supplementTableLines([]), ["| 命令 | 退出码 | 耗时 |", "| --- | --- | --- |", "| （没有需要补跑的门禁脚本） | — | — |"]);
+eq(
+  "const/补跑表·有结果逐行列出",
+  supplementTableLines([{ name: "pnpm knip", exitCode: 0, seconds: "2", tail: "", rejected: false }]),
+  ["| 命令 | 退出码 | 耗时 |", "| --- | --- | --- |", "| pnpm knip | 0 | 2s |"],
+);
 eq("const/指纹前缀", FINGERPRINT_PREFIX, "<!--wf-fp:");
 isTrue("const/钩子拒推行的识别", HOOK_REJECT.test("[pre-push] 拒绝推送：typecheck:all 未通过") && !HOOK_REJECT.test("remote rejected"), "本地 pre-push 钩子的拒推行");
 eq(
@@ -525,14 +546,24 @@ eq(
   undiscussedOutliers([mkFinding({ id: "S15-1", scope: "out", fix: "" }), mkFinding({ id: "S15-2", scope: "out", fix: "" })], ["S15-1"]).map((it) => it.id),
   ["S15-2"],
 );
-// 出环前的修订轮数（修订满 3 轮仍不出环即 blocked，不升级模型）：数上一条 S15、或上一条出环的 S13 之后的 S14。
-eq("revise/出环前的S14轮数", reviseCountFromTails(tailsOf([vc("S13", { p1: 2 }), vc("S14", { round: 1 }), vc("S11", { gate: "PASS" }), vc("S13", { p1: 1 }), vc("S14", { round: 2 }), vc("S11", { gate: "PASS" }), vc("S13", { p1: 1 })])), 2);
-eq("revise/出环后重新计数", reviseCountFromTails(tailsOf([vc("S13", { p1: 2 }), vc("S14", { round: 1 }), vc("S11", { gate: "PASS" }), vc("S13", { p0: 0, p1: 0 }), vc("S15", { mergeable: true }), vc("S14", { round: 2 })])), 1);
-// 出环后 CI 红且基线为绿：S15 直接回 S14（没有 S15 尾块）——这一轮从出环处重新计数
-eq("revise/出环后CI红直接回修订时没有S15尾块也从出环处计数", reviseCountFromTails(tailsOf([vc("S13", { p1: 2 }), vc("S14", { round: 1 }), vc("S11", { gate: "PASS" }), vc("S13", { p0: 0, p1: 0 }), vc("S15g", { gate: "PASS" }), vc("S14", { round: 2 }), vc("S11", { gate: "PASS" }), vc("S13", { p1: 1 }), vc("S14", { round: 3 })])), 2);
-eq("revise/S15退回施工不经S14所以不计", reviseCountFromTails(tailsOf([vc("S13", { p0: 0, p1: 0 }), vc("S15", { mergeable: false }), vc("S11", { gate: "PASS" }), vc("S13", { p1: 2 }), vc("S14", { round: 1 })])), 1);
-eq("revise/没有尾块是0轮", [reviseCountFromTails([]), reviseCountFromTails(tailsOf([vc("S11", { gate: "PASS" }), vc("S12", {}), vc("S13", { p0: 0, p1: 0 })]))], [0, 0]);
-eq("revise/一直没出环就一路累加", reviseCountFromTails(tailsOf([vc("S14", { round: 1 }), vc("S14", { round: 2 }), vc("S14", { round: 3 }), vc("S13", { p1: 1 })])), 3);
+// 修订累计（#21 配套规则 2、4）：S14 修订与独立验收退回施工各算一轮，跨出环累计；满 REVISE_CAP 后还要再修就停。
+// 回归样例（独立检查 P1）：原实现「S15 退回不计上限」，S15 ⇄ S10 可以无限退回。
+eq(
+  "revise/累计=S14数+退回数",
+  fixRoundsFromTails(tailsOf([vc("S13", { p1: 2 }), vc("S14", { round: 1 }), vc("S11", { gate: "PASS" }), vc("S13", { p0: 0, p1: 0 }), vc("S15", { mergeable: false }), vc("S11", { gate: "PASS" }), vc("S13", { p0: 0, p1: 0 }), vc("S15", { mergeable: true }), vc("S14", { round: 2 })])),
+  3,
+);
+eq("revise/可合并的验收与CI替代证据不算修订", fixRoundsFromTails(tailsOf([vc("S11", { gate: "PASS" }), vc("S12", {}), vc("S13", { p0: 0, p1: 0 }), vc("S15g", { gate: "PASS" }), vc("S15", { mergeable: true })])), 0);
+eq("revise/没有尾块是0轮", fixRoundsFromTails([]), 0);
+eq(
+  "revise/出环后CI红回修订接着累计",
+  fixRoundsFromTails(tailsOf([vc("S13", { p1: 2 }), vc("S14", { round: 1 }), vc("S11", { gate: "PASS" }), vc("S13", { p0: 0, p1: 0 }), vc("S15g", { gate: "PASS" }), vc("S14", { round: 2 }), vc("S11", { gate: "PASS" }), vc("S13", { p1: 1 }), vc("S14", { round: 3 })])),
+  3,
+);
+eq("revise/累计不到上限不停", [reviseCapReached(0, 0), reviseCapReached(2, 0), reviseCapReached(2, 1)], [false, false, false]);
+eq("revise/累计满3轮还要再修就停", [reviseCapReached(3, 0), reviseCapReached(4, 0), reviseCapReached(3, 1)], [true, true, true]);
+eq("revise/人工解除blocked后重跑每次再给一轮", [reviseCapReached(3, 3), reviseCapReached(3, 2), reviseCapReached(4, 3), reviseCapReached(4, 4)], [false, true, true, false]);
+eq("revise/入口折算：起点S10时那次退回算本程的一轮", [fixRoundsAtStartOf("S10", 3), fixRoundsAtStartOf("S14", 3), fixRoundsAtStartOf("S11", 3), fixRoundsAtStartOf("S10", 0)], [2, 3, 3, 0]);
 const handoffs: IssueCommentData[] = [
   { body: "AI-Agent: zcode 接手（2026-12-12 09:00）。流程：…", url: "" },
   { body: "AI-Agent: ZCode（ready-to-merged workflow） 接手（2026-12-13 10:00）。流程：…", url: "" },

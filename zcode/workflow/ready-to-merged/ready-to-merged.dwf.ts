@@ -34,7 +34,7 @@ args:
 //   最终代码（#21「S15 功能定稿」）。
 // - 真相源是 PR 头：续跑按 PR 评论里最新的 verdict 尾块定起点，HEAD 与记录不同就从 S11 重跑
 //   （#21 配套规则 5）。
-// - 修订不升级模型：出环前修订满 3 轮仍不出环即 status:blocked（维护者 2026-12-14 定）。
+// - 修订不升级模型：S14 修订与独立验收退回施工合计满 3 轮还要再修即 status:blocked（维护者 2026-12-14 定）。
 // ============================================================================
 
 // ────────────────────────── 参数收窄 ──────────────────────────
@@ -183,7 +183,7 @@ function pickProblem(p: AccountPick): string {
 // - Flash 不可用：S10 / S11 / S14 改 MiMo，S9 / S12 仍 MiMo，S13 改 GLM-5.4（施工者 ≠ 审查者）；
 // - MiMo 不可用：S9 / S12 / S13 改 GLM-5.4，S10 / S11 / S14 仍 Flash，S15 仍 GLM-5.4（独立性靠输入隔离）。
 // 两个以上同时不可用只剩一个模型 → 入口即停（独立审查在结构上不可能存在）；
-// S15 恒为 GLM-5.4，缺了同样入口即停。修订不升级模型：修订满 REVISE_CAP 轮仍不出环即 blocked。
+// S15 恒为 GLM-5.4，缺了同样入口即停。修订不升级模型：S14 修订与 S15 退回施工合计满 REVISE_CAP 轮还要再修即 blocked。
 type TierName = "normal" | "flashMissing" | "mimoMissing";
 interface TierSel {
   tier: TierName;
@@ -260,7 +260,11 @@ function selectTier(rows: GenModelRow[]): TierResult {
 // ────────────────────────── 常量与阈值 ──────────────────────────
 // 阈值只放在脚本控制流里，不插进 ask 文本（改阈值不重写 prompt、不冲缓存）。
 const ALL_TYPES: string[] = ["bug", "feature", "task", "chore", "docs"];
-const REVISE_CAP = 3; // 修订轮次上限（#21 配套规则 2 的上限）：满 3 轮仍不出环即 blocked，不升级模型（维护者 2026-12-14 定）
+// 修订轮次上限（#21 配套规则 2 的上限；规则 4：S15 退回施工的轮次也计入）：S14 修订与 S15 退回合计满 3 轮
+// 还要再修即 blocked，不升级模型（维护者 2026-12-14 定）。#21 的 S15 定稿表写的是「退回不计上限」，与配套规则 4
+// 相反；取「计入」——AGENTS.md 禁止清单有「同一问题尝试超过 3 次仍失败 → 停」，且「以 S15 定稿为准」那条优先规则
+// 只管降级表。这是推定，可否决。
+const REVISE_CAP = 3;
 const STEP_CAP = 60; // 调度循环硬上限
 const CMD_RETRY_CAP = 3; // 幂等命令最多 3 次尝试
 const COMMENT_RETRY_CAP = 3; // 发评论最多 3 次尝试（每次重试前先按指纹查重）
@@ -283,8 +287,30 @@ const INSTALL_TIMEOUT_MS = 1_800_000;
 const GATE_NODE_OPTIONS = "--max-old-space-size=4096";
 // sh -c 包装的命令先把常见安装位置补进 PATH：GUI 启动的工具 PATH 常缺 pnpm（仓库 pre-push 钩子同款补法）
 const SH_PATH_PREFIX = 'export PATH="$HOME/Library/pnpm:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"';
-// CI 替代证据的补跑项：CI 步骤里有、而 pnpm check 没带上的门禁（#65 点名两项），按 package.json 是否有脚本取舍
-const SUPPLEMENT_SCRIPTS: string[] = ["test:coverage", "knip"];
+// CI 替代证据的补跑项：各仓 CI 工作流里有、而 pnpm check 没带上的门禁（#21「另两仓实施时照 CI 步骤逐项核对」；
+// 2026-12-14 逐仓对照 .github/workflows/*.yml 与根 package.json 的 check 脚本）：
+// - essay_to_video：test:coverage（覆盖率阈值只在 CI 把关）、knip（check 脚本不含）
+// - essay-product：Quality Gate 的每一步 check 都带上了，没有补跑项
+// - essay-bulk：embed-kit.yml 的 A 层门禁（check 不含），照它的 paths 过滤，只在 PR 改到 embed-kit/** 或 *.py 时触发
+// 表里没有的仓库退回 #21 点名的两项。各项仍按 package.json 是否有脚本取舍。
+const SUPPLEMENT_SCRIPTS_BY_REPO: Record<string, string[]> = {
+  "wujiren/essay_to_video": ["test:coverage", "knip"],
+  "wujiren/essay-product": [],
+  "wujiren/essay-bulk": ["check:embed-kit"],
+};
+const DEFAULT_SUPPLEMENT_SCRIPTS: string[] = ["test:coverage", "knip"];
+const CONDITIONAL_SUPPLEMENTS: Record<string, { script: string; paths: RegExp[] }> = {
+  "wujiren/essay-bulk": { script: "check:embed-kit", paths: [/^embed-kit\//, /\.py$/, /^\.github\/workflows\/embed-kit\.yml$/] },
+};
+// CI 里有、这份替代证据不覆盖的作业（各仓 CI 工作流实读，2026-12-14）：替代证据评论里如实列出，不冒充全覆盖。
+const CI_NOT_SUPPLEMENTED: Record<string, string> = {
+  "wujiren/essay_to_video": "Integration job（`pnpm test:integration`：server-health 冒烟与固件管线）",
+  "wujiren/essay-product": "E2E flows job（product-web flows）——它在 CI 里本身就是暂不阻断的（步骤级 continue-on-error），这里同样不阻断",
+};
+// 生产数据根红线（各仓 AGENTS.md「生产数据红线」，先于一切）。这是任务文本约束，没有机械门禁：子代理经仓根软链写
+// 数据卷不留 git 痕迹，事后核对看不到（出口的 notCovered 如实声明）。
+const DATA_ROOT_RULE =
+  "生产数据根禁止任何写入：仓根指向生产数据卷的软链（如 essay-bulk 的 product_data/、deploy/、Crouton_Alpha/，以该仓 AGENTS.md「生产数据红线」为准）及其目标，不起会写生产库的命令、不跑写库脚本；需要数据根时把数据目录指到临时目录。";
 const EVIDENCE_RAW_CHARS = 12_000; // 每条命令贴进评论的原始输出尾部上限
 const GATE_ASK_PASS_CHARS = 2_000; // 门禁证据员看得到的输出尾部：通过的命令只给结尾（没有失败可读）
 const GATE_ASK_FAIL_CHARS = 12_000; // 失败的命令给足失败现场
@@ -445,8 +471,9 @@ interface ResumePlan {
 let baseline = "main@未知";
 let steps = 0;
 let reviewRound = 0; // S13 已发评论的轮数（跨运行按 PR 评论续号）
-let reviseRounds = 0; // 出环前已修订的轮数（S13 裁决零 P0 + P1 全闭即出环、清零）
-let s15Returns = 0;
+let fixRounds = 0; // 修订累计：S14 修订 + 独立验收退回施工，跨出环累计（续跑按 PR 评论回填）
+let fixRoundsAtStart = 0; // 本次运行入口处的修订累计——人工解除 blocked 后重跑，每次运行再给一轮修订
+let s15Returns = 0; // 其中独立验收退回施工的次数
 let wtPath = "";
 let branch = "";
 let prNumber = 0;
@@ -1081,17 +1108,18 @@ function resumeStart(comments: PrCommentData[], head: string): ResumePlan {
   }
   return { start: "S11", note: `不认识的尾块阶段「${stage}」，从本地门禁重跑` };
 }
-// 续跑时回填修订轮数：数上一条 S15 尾块、或上一条「零 P0 + P1 全闭」的 S13 尾块（出环）之后的 S14 轮数——
-// 与运行中「出环即清零」同一口径。S15 退回施工走 S10，不经 S14，所以不计入。
-function reviseCountFromTails(tails: Record<string, unknown>[]): number {
-  let since = 0;
-  for (let i = tails.length - 1; i >= 0; i--) {
-    const st = fieldStrOr(tails[i], "stage", "");
-    if (st === "S15") break;
-    if (st === "S13" && fieldIntOr(tails[i], "p0", 0) === 0 && fieldIntOr(tails[i], "p1", 0) === 0) break;
-    if (st === "S14") since += 1;
-  }
-  return since;
+// 续跑时回填修订累计：PR 评论里 S14 尾块的条数 + 判了「退回施工」的 S15 尾块的条数（与运行中的计数同一口径）。
+function fixRoundsFromTails(tails: Record<string, unknown>[]): number {
+  return tails.filter((t) => fieldStrOr(t, "stage", "") === "S14" || (fieldStrOr(t, "stage", "") === "S15" && !fieldBoolOr(t, "mergeable", false))).length;
+}
+// 修订轮次上限在这里判：累计满 REVISE_CAP 之后还要再修就停。入口时累计已满的运行（维护者解除 blocked 后重跑）
+// 再给一轮——blocked 说明里写的「摘掉 blocked 重跑，每次重跑再给一轮修订」靠它成立。
+function reviseCapReached(fixNow: number, atStart: number): boolean {
+  return fixNow >= REVISE_CAP && fixNow - atStart >= 1;
+}
+// 入口处的修订累计按续跑起点折算：起点是 S10（上一轮独立验收已退回）时，那次退回在本程才兑现成施工，算本程的一轮。
+function fixRoundsAtStartOf(start: string, fixNow: number): number {
+  return start === "S10" ? Math.max(0, fixNow - 1) : fixNow;
 }
 // 还没开过讨论的范围外发现（上一程开过的与本程已开的都不再开）。
 function undiscussedOutliers(items: Finding[], done: string[]): Finding[] {
@@ -1806,10 +1834,34 @@ async function runGates(): Promise<GateEvidence | null> {
   return ev;
 }
 // CI 替代证据的补跑：CI 步骤里有、而 pnpm check 没带上的门禁（#65 点名 test:coverage 与 knip）。
+// 本仓要补跑的脚本：按仓取清单；带 paths 过滤的只在 PR 改到匹配路径时才跑。改动清单读不到（changed 为 null）
+// 时按改到了处理——宁多跑一项，不漏一项。
+function supplementScriptsFor(repoName: string, changed: string[] | null): string[] {
+  const base: string[] = SUPPLEMENT_SCRIPTS_BY_REPO[repoName] ?? DEFAULT_SUPPLEMENT_SCRIPTS;
+  const cond: { script: string; paths: RegExp[] } | undefined = CONDITIONAL_SUPPLEMENTS[repoName];
+  if (cond === undefined) return base;
+  const touched = changed === null || changed.some((p) => cond.paths.some((re) => re.test(p)));
+  return touched ? base : base.filter((s) => s !== cond.script);
+}
+// 替代证据没有覆盖的 CI 作业：没有就返回空串（评论里不出这一行）。
+function ciNotSupplementedNote(repoName: string): string {
+  const note: string | undefined = CI_NOT_SUPPLEMENTED[repoName];
+  return note === undefined ? "" : `CI 里还有、这份替代证据**没有覆盖**的作业：${note}。本评论不对它下结论。`;
+}
+function supplementTableLines(cmds: GateCmd[]): string[] {
+  return [
+    "| 命令 | 退出码 | 耗时 |",
+    "| --- | --- | --- |",
+    ...(cmds.length === 0 ? ["| （没有需要补跑的门禁脚本） | — | — |"] : []),
+    ...cmds.map((c) => `| ${c.name} | ${c.exitCode} | ${c.seconds}s |`),
+  ];
+}
 async function runSupplements(): Promise<{ ok: boolean; cmds: GateCmd[] }> {
   const scripts = await scriptNames();
+  const namesRun = await runGit("读改动文件清单（定补跑项）", ["-C", wtPath, "diff", "--name-status", "--no-renames", "origin/main...HEAD"]);
+  const changed = namesRun.exitCode === 0 ? parseDiffNames(namesRun.stdout).map((e) => e.path) : null;
   const cmds: GateCmd[] = [];
-  for (const name of SUPPLEMENT_SCRIPTS) {
+  for (const name of supplementScriptsFor(repo, changed)) {
     if (!scripts.has(name)) continue;
     const cmd = await timedGate(`CI 替代证据补跑 pnpm ${name}`, `pnpm ${name}`, gateScript(name), FULL_GATE_TIMEOUT_MS);
     cmds.push(cmd);
@@ -2047,7 +2099,7 @@ const PLANNER_SYSTEM = [
 ].join("");
 const BUILDER_SYSTEM = [
   "你是施工者：在指定 worktree 里按施工规划写代码与测试，严格按仓库的 AGENTS.md 与实现手册施工。",
-  "纪律：按步提交；Conventional Commits 中文描述 type(scope): 做了什么——为什么，每个提交末尾加 trailer「AI-Agent: zcode」；每个提交能独立通过 typecheck；全部改动必须提交；只动 worktree 内的文件；禁止 push、禁止任何 gh 写命令、禁止 --no-verify；禁止提交 .env、密钥、数据文件与大二进制。",
+  "纪律：按步提交；Conventional Commits 中文描述 type(scope): 做了什么——为什么，每个提交末尾加 trailer「AI-Agent: zcode」；每个提交能独立通过 typecheck；全部改动必须提交；只动 worktree 内的文件；禁止 push、禁止任何 gh 写命令、禁止 --no-verify；禁止提交 .env、密钥、数据文件与大二进制。" + DATA_ROOT_RULE,
   "红线（碰到就停，不要绕）：需要改 engine-service /v1/* 对外面或契约锁清单文件；需要 kernel import lab 或本仓 import 兄弟仓；方案与现场矛盾到无法开工——把已完成的工作提交好，在尾块 redLine 里写明。",
   "如果某项检查不可能通过，或指令互相矛盾，如实说明并停下，不要伪造通过。回答末尾必须有 <!--verdict ...--> 尾块，没有视为未完成。",
 ].join("");
@@ -2062,12 +2114,13 @@ const REVIEWER_SYSTEM = [
   "回答第一行是裁决行；末尾必须有 <!--verdict ...--> 尾块，没有视为未完成。",
 ].join("");
 const FIXER_SYSTEM = [
-  "你是修订者：只按给到的清单修订，清单之外的改动视为越界（下一轮审查会挡回）。在指定 worktree 里改，新提交用 Conventional Commits（fix(scope): 做了什么——为什么），每个提交末尾加 trailer「AI-Agent: zcode」，全部改动必须提交；禁止 push、禁止任何 gh 写命令、禁止 --no-verify；不碰施工红线。",
+  "你是修订者：只按给到的清单修订，清单之外的改动视为越界（下一轮审查会挡回）。在指定 worktree 里改，新提交用 Conventional Commits（fix(scope): 做了什么——为什么），每个提交末尾加 trailer「AI-Agent: zcode」，全部改动必须提交；禁止 push、禁止任何 gh 写命令、禁止 --no-verify；不碰施工红线。" + DATA_ROOT_RULE,
   "逐条如实说明怎么修的；修不了的写明原因，不要假装修好。如果某项修不了或指令互相矛盾，如实说明。回答末尾必须有 <!--verdict ...--> 尾块，没有视为未完成。",
 ].join("");
 const JUDGE_SYSTEM = [
   "你是独立验收人：不看 PR 的历史过程，只看 issue 的方案与最终代码，判断是否完成了最初的要求、范围内还有没有没修好的 P0 / P1。",
-  "只读工作：禁止执行任何 gh / git 写命令，禁止改任何文件，禁止读 PR 评论、评审正文与自审（输入只限任务里给的材料）。",
+  "只读工作：禁止执行任何 gh / git 写命令，禁止改任何文件，禁止读 PR 评论、评审正文与自审（输入只限任务里给的材料）。" + DATA_ROOT_RULE,
+  "需要起服务做验证时可以起，但只在临时数据目录上起；跑完清理进程、端口与临时目录。",
   "发现按「是否在 issue 范围内」分流，不按「是否新提出」分流：范围内的 P0 / P1 退回施工；范围内的 P2 开新 issue；范围外的发现只开讨论、不回退本 PR。issue 没写但你觉得该做的一律算范围外，不挡回。只提具体、可执行、值得单独处理的发现；泛泛的改进感想不要列。",
   "内容审查已定的条目不重新定级，只有确实不需要修的才列进 waived 并写明理由。回答第一行是明文结论；末尾必须有 <!--verdict ...--> 尾块。拿不准就如实报，不要放水。",
 ].join("");
@@ -2136,7 +2189,7 @@ function builderAsk(site: string, plan: string, returned: Finding[]): string {
     "3. 提交规范：Conventional Commits 中文描述 type(scope): 做了什么——为什么，每个提交末尾加 trailer「AI-Agent: zcode」（协作规范 §11）；每个提交能独立通过 typecheck；按步拆分提交，不堆成一个提交。",
     "4. 全部改动必须提交（不留未提交改动）；禁止 push（推送由程序执行）；禁止任何 gh 写命令；禁止 --no-verify；只动 worktree 内的文件；禁止提交 .env、密钥、数据文件与大二进制。",
     "5. 红线（碰到就停，不要绕）：需要改 engine-service /v1/* 对外面或契约锁清单文件；需要 kernel import lab 或本仓 import 兄弟仓；方案与现场矛盾到无法开工。遇到红线：把已完成的工作提交好，在尾块 redLine 里写明。",
-    "6. worktree 的环境准备（.env、测试夹具软链等）按仓库手册做，一律不入库；依赖没装就先 pnpm install。提交前自己跑定向测试与 typecheck 确认；全量门禁由程序在你之后执行，不必自己跑全量。",
+    `6. worktree 的环境准备（.env、测试夹具软链等）按仓库手册做，一律不入库；依赖没装就先 pnpm install。${DATA_ROOT_RULE}提交前自己跑定向测试与 typecheck 确认；全量门禁由程序在你之后执行，不必自己跑全量。`,
     "",
     "输出：施工说明（改了什么、怎么验证的、哪些没把握）；末尾尾块：",
     "<!--verdict",
@@ -2197,7 +2250,7 @@ function writerAsk(site: string, plan: string, evidence: string, templateText: s
 function reviewAsk(round: number, firstInRun: boolean, priorText: string, evidence: string, site: string): string {
   const lines = [
     `对 ${repo}#${issueRef}「${issueTitle}」的任务分支做 PR 侧第 ${round} 轮内容审查。`,
-    `只读：读 worktree ${wtPath} 的改动（git -C ${wtPath} diff origin/main...HEAD、git -C ${wtPath} log origin/main..HEAD），逐条对照 issue 的方案与验收标准；禁止改任何文件，禁止任何 gh / git 写命令，不要自己跑全量门禁（证据已给；为核实断言跑定向测试可以）。`,
+    `只读：读 worktree ${wtPath} 的改动（git -C ${wtPath} diff origin/main...HEAD、git -C ${wtPath} log origin/main..HEAD），逐条对照 issue 的方案与验收标准；禁止改任何文件，禁止任何 gh / git 写命令，不要自己跑全量门禁（证据已给；为核实断言跑定向测试可以）。${DATA_ROOT_RULE}`,
     issueMaterial(),
     "",
     "【本轮门禁证据】",
@@ -2245,7 +2298,7 @@ function fixAsk(reason: string, site: string): string {
     "【现场】",
     site,
     "",
-    "要求：新提交用 Conventional Commits（fix(scope): 做了什么——为什么），每个提交末尾加 trailer「AI-Agent: zcode」，全部改动必须提交；禁止 push、禁止任何 gh 写命令、禁止 --no-verify；不碰施工红线（/v1/* 对外面、契约锁清单文件、kernel import lab、本仓 import 兄弟仓）；逐条说明怎么修的；修不了的如实写明原因，不要假装修好。",
+    `要求：新提交用 Conventional Commits（fix(scope): 做了什么——为什么），每个提交末尾加 trailer「AI-Agent: zcode」，全部改动必须提交；禁止 push、禁止任何 gh 写命令、禁止 --no-verify；不碰施工红线（/v1/* 对外面、契约锁清单文件、kernel import lab、本仓 import 兄弟仓）；逐条说明怎么修的；修不了的如实写明原因，不要假装修好。${DATA_ROOT_RULE}`,
     "如果给到了 rebase 任务：在 worktree 里执行 git rebase origin/main 并解决冲突，完成后不得留下进行中的 rebase。",
     "如果给的是门禁 / 钩子失败：修的是代码或测试本身，不得用 --no-verify、SKIP_PUSH_CHECK、放宽断言或删测试的方式过关。",
     "关于「贴证据」类修法：你的修订说明会由程序原样发到 PR 上（标题【执行处置】S14 修订说明），你自己不许发评论。所以修法里要求「把证据贴到 PR」「发执行处置评论」的，把证据原文（命令、输出、时间、位置）写进这份修订说明就算完成，并在尾块 fixed 里列出该条。确实做不到的（需要第二台设备、需要维护者本人操作、需要改方案）如实写明并移交，列入 unfixed。",
@@ -2261,7 +2314,7 @@ function fixAsk(reason: string, site: string): string {
 function judgeAsk(s13List: string, evidence: string, base: string, head: string): string {
   return [
     `对 ${repo}#${issueRef}「${issueTitle}」做独立验收。`,
-    `只读：在 worktree ${wtPath} 里看最终代码——git -C ${wtPath} diff ${base}...${head}（base 是变基后的 origin/main，head 是 PR 头）；禁止改任何文件，禁止任何 gh / git 写命令，禁止读 PR 评论、评审正文与自审（输入只限本任务给的材料）。可以跑定向测试核实。`,
+    `只读：在 worktree ${wtPath} 里看最终代码——git -C ${wtPath} diff ${base}...${head}（base 是变基后的 origin/main，head 是 PR 头）；禁止改任何文件，禁止任何 gh / git 写命令，禁止读 PR 评论、评审正文与自审（输入只限本任务给的材料）。可以跑定向测试核实。${DATA_ROOT_RULE}`,
     "",
     "【输入白名单】",
     "一、issue 方案与验收标准：",
@@ -2445,7 +2498,7 @@ function findingsForReport(items: Finding[]): Record<string, string>[] {
 
 // ────────────────────────── 停点与出口 ──────────────────────────
 function attemptsSummary(): string {
-  return `steps=${steps}，reviewRounds=${reviewRound}，reviseRounds=${reviseRounds}，s15Returns=${s15Returns}`;
+  return `steps=${steps}，reviewRounds=${reviewRound}，fixRounds=${fixRounds}（S14 ${reviseTotal}、S15 退回 ${s15Returns}；本次运行入口时 ${fixRoundsAtStart}）`;
 }
 function stopPointLine(): string {
   const prPart = prExists ? `PR #${prNumber}${prUrl === "" ? "" : `（${prUrl}）`}` : "尚未开 PR";
@@ -2464,6 +2517,7 @@ function notCoveredLines(): string[] {
   return [
     "合并由维护者执行，本 workflow 不合并；合并后的收尾（清旧标签）需重跑本 workflow 完成",
     "方案与代码的判断质量由各节点的独立上下文保证，脚本不做二次事实复核",
+    "生产数据根（仓根指向生产数据卷的软链及其目标）的写防护只有任务文本约束，没有机械门禁——子代理经软链写入不留 git 痕迹，事后核对看不到",
   ];
 }
 function stoppedReturn(conclusion: string, reason: string, extra: Record<string, unknown>): Record<string, unknown> {
@@ -2595,16 +2649,19 @@ function taskShScript(force: boolean): string {
   return `${SH_PATH_PREFIX}; cd '${checkout}' && AGENT_NAME='${AGENT_LABEL}' scripts/collab/task.sh new ${issueRef}${force ? " --force" : ""}`;
 }
 // 回修订：S14 → S11 重跑门禁 → 进（增量）内容审查 → 独立验收；S12 不重复（PR 没开时才补开）。
-// 修订轮次上限（#21 配套规则 2 的上限 3 轮）在这里统一把关：出环前已修订满 REVISE_CAP 轮仍要再修 →
-// blocked 出口，不升级模型（维护者 2026-12-14 定；AGENTS.md 禁止清单：同一问题尝试超过 3 次仍失败 → 停，
-// issue 留言 + status:blocked）。返回 null 表示已排进队列。
+// 修订轮次上限（#21 配套规则 2 的上限 3 轮，S15 退回也计入）在这里统一把关：S14 修订与 S15 退回累计满 REVISE_CAP 轮
+// 还要再修 → blocked 出口，不升级模型（维护者 2026-12-14 定；AGENTS.md 禁止清单：同一问题尝试超过 3 次仍失败 → 停，
+// issue 留言 + status:blocked）。维护者解除 blocked 后重跑，每次运行再给一轮（见 reviseCapReached）。
+async function blockForReviseCap(what: string, blockLines: string[]): Promise<Record<string, unknown>> {
+  return enterBlocked(`${what}：累计修订 ${fixRounds} 轮（S14 修订 ${reviseTotal}、独立验收退回 ${s15Returns}）仍没过关`, [
+    ...blockLines,
+    `修订轮次上限 ${REVISE_CAP} 轮（#21 配套规则 2、4：S14 修订与独立验收退回施工合计），修订不升级模型（维护者 2026-12-14 定）；同一问题尝试超过 3 次仍失败 → 停（AGENTS.md 禁止清单）。换个思路或由维护者接手后，摘掉 blocked 重跑——每次重跑再给一轮修订，仍不过再停。`,
+  ]);
+}
+// 回修订：S14 → S11 重跑门禁 → 进（增量）内容审查 → 独立验收；S12 不重复（PR 没开时才补开）。
+// 返回 null 表示已排进队列。
 async function routeToRevise(what: string, blockLines: string[]): Promise<Record<string, unknown> | null> {
-  if (reviseRounds >= REVISE_CAP) {
-    return await enterBlocked(`${what}：出环前已修订 ${reviseRounds} 轮仍不出环`, [
-      ...blockLines,
-      `修订轮次上限 ${REVISE_CAP} 轮（#21 配套规则 2），修订不升级模型（维护者 2026-12-14 定）；同一问题尝试超过 3 次仍失败 → 停（AGENTS.md 禁止清单）。换个思路或由维护者接手后，摘掉 blocked 重跑，每次重跑再给一轮修订。`,
-    ]);
-  }
+  if (reviseCapReached(fixRounds, fixRoundsAtStart)) return await blockForReviseCap(what, blockLines);
   queue = prExists ? ["S14", "S11", "S13", "S15"] : ["S14", "S11", "S12", "S13", "S15"];
   return null;
 }
@@ -2853,12 +2910,10 @@ async function settleCi(prHead: string, waitRounds: number): Promise<CiSettle> {
     `- 这不是 CI 通过。PR 头 \`${prHead.slice(0, 8)}\` 上的 CI 结论是 **${state === "NOT_RUN" ? "NOT_RUN（没有有效 run：未创建 / 全部跳过 / 无法启动）" : "FAIL"}**；基线 ${baseline} 上的 CI 结论是 FAIL——失败先于本 PR 存在。`,
     "- 替代证据（#21「CI 三态与替代口径」）：",
     `  1. 全量 \`pnpm check\` 已在任务分支 worktree 内实跑并通过——见 ${evComment.url === "" ? "S11 本地门禁证据评论" : evComment.url}（记录的 HEAD 与 PR 头一致，且已推送）。`,
-    "  2. 补跑 CI 步骤里有、`pnpm check` 没带上的门禁：",
+    "  2. 补跑 CI 步骤里有、`pnpm check` 没带上的门禁（对照本仓 `.github/workflows/` 逐项核对后定的清单）：",
     "",
-    "| 命令 | 退出码 | 耗时 |",
-    "| --- | --- | --- |",
-    ...(sub.cmds.length === 0 ? ["| （仓库没有可补跑的脚本） | — | — |"] : []),
-    ...sub.cmds.map((c) => `| ${c.name} | ${c.exitCode} | ${c.seconds}s |`),
+    ...supplementTableLines(sub.cmds),
+    ...(ciNotSupplementedNote(repo) === "" ? [] : ["", `  3. ${ciNotSupplementedNote(repo)}`]),
     "",
     "后续：额度恢复后以 CI 为准——CI 随后跑红视为新事实，重开增量评审（本地绿不构成对 CI 红的豁免；基线仍为红的不因此重开）。",
     "",
@@ -2957,7 +3012,7 @@ const MODELS = { build: TIER.build.id, planner: TIER.planner.id, reviewer: TIER.
 const MREF = { planner: refOf(TIER.planner), reviewer: refOf(TIER.reviewer), judge: refOf(TIER.judge) };
 for (const note of TIER.notes) log(note);
 log(
-  `模型档：${TIER.tier}；施工 / 门禁证据 / 修订 ${MODELS.build}；施工规划 / 自审 ${MODELS.planner}；内容审查 ${MODELS.reviewer}；独立验收 ${MODELS.judge}；修订满 ${REVISE_CAP} 轮不出环即 blocked，不升级模型`,
+  `模型档：${TIER.tier}；施工 / 门禁证据 / 修订 ${MODELS.build}；施工规划 / 自审 ${MODELS.planner}；内容审查 ${MODELS.reviewer}；独立验收 ${MODELS.judge}；S14 修订与独立验收退回合计满 ${REVISE_CAP} 轮还要再修即 blocked，不升级模型`,
 );
 
 // ────────────────────────── 阶段二：S8 接手与续跑同步 ──────────────────────────
@@ -3082,8 +3137,9 @@ if (prHit !== null) {
     }
   }
   const tails = tailsOf(pr0.comments);
-  // 出环前的修订轮数回填（S15 退回施工不经 S14，不计入）
-  reviseRounds = reviseCountFromTails(tails);
+  // 修订累计回填：S14 修订 + 判了退回施工的独立验收，各算一轮；起点是 S10 时那次退回算本程的一轮
+  fixRounds = fixRoundsFromTails(tails);
+  fixRoundsAtStart = fixRoundsAtStartOf(start, fixRounds);
   s15Returns = tails.filter((t) => fieldStrOr(t, "stage", "") === "S15" && !fieldBoolOr(t, "mergeable", false)).length;
   // 已开过讨论的范围外发现、已闭环的 P2：续跑补登记时不重复开
   for (const t of tails) {
@@ -3617,7 +3673,6 @@ while (queue.length > 0) {
       if (stopReview !== null) return stopReview;
     } else {
       todo = [];
-      reviseRounds = 0; // 出环（零 P0 + P1 全闭）：修订轮次上限只管「仍不出环」，出环后重新计数
       log(`S13：第 ${round} 轮零 P0 + P1 全闭，出环，进 S15`);
       queue = ["S15"];
     }
@@ -3654,7 +3709,7 @@ while (queue.length > 0) {
     if (stray.length > 0) {
       return await stopWithNotice("【情况说明】ready-to-merged 停止：写面越界", stray);
     }
-    reviseRounds += 1;
+    fixRounds += 1;
     reviseTotal += 1;
     const fixed = readStringArray(got.fields["fixed"]);
     const unfixed = readStringArray(got.fields["unfixed"]);
@@ -3724,6 +3779,7 @@ while (queue.length > 0) {
     let blocking: Finding[] = [];
     let books = { p2Closed: true, lines: [] as string[], leftover: [] as Finding[], discussedNow: [] as string[], transferredNow: [] as string[] };
     const newNotes: string[] = [];
+    let verdictUrl = ""; // 本次独立验收结论评论的链接（续做收尾时没有新发评论，留空）
     const prior = mergeableVerdictFor(prNow.comments, prHead);
     if (prior !== null) {
       s15Items = parseFindings(prior.body) ?? [];
@@ -3834,6 +3890,7 @@ while (queue.length > 0) {
       if (verdict === "") {
         return await stopWithNotice("【情况说明】独立验收结论评论发布失败", ["结论没有落到 PR 上——停下；重跑会在同一 HEAD 上重新验收一次"]);
       }
+      verdictUrl = verdict;
       report({
         event: "S15 独立验收",
         issue: issueNum,
@@ -3849,9 +3906,17 @@ while (queue.length > 0) {
       });
     }
     if (!mergeable) {
+      // 退回施工也是一轮修订，计入同一个上限（#21 配套规则 4）
+      if (reviseCapReached(fixRounds, fixRoundsAtStart)) {
+        return await blockForReviseCap("独立验收退回施工", [
+          `范围内未修好的条目：${blocking.map((it) => it.id).join("、")}`,
+          `验收评论：${verdictUrl === "" ? "（见 PR 上最新的【方案审核】独立验收评论）" : verdictUrl}`,
+        ]);
+      }
+      fixRounds += 1;
       s15Returns += 1;
       todo = blocking;
-      log(`独立验收退回施工：范围内 P0 ×${countLevel(blocking, "P0")}、P1 ×${countLevel(blocking, "P1")}（退回不计上限）`);
+      log(`独立验收退回施工：范围内 P0 ×${countLevel(blocking, "P0")}、P1 ×${countLevel(blocking, "P1")}（计入修订轮次上限，累计 ${fixRounds} 轮）`);
       queue = ["S10", "S11", "S13", "S15"];
     } else {
       // ③ 收尾：P2 转出闭环 + CI 结论可判 → 转 Ready → 停人合并
@@ -3902,6 +3967,7 @@ while (queue.length > 0) {
         ],
         notCovered: [
           "合并由维护者执行；合并后重跑本 workflow 清旧状态标签",
+          "生产数据根（仓根指向生产数据卷的软链及其目标）的写防护只有任务文本约束，没有机械门禁——子代理经软链写入不留 git 痕迹，事后核对看不到",
           ...(books.leftover.length > 0 ? [`有 ${books.leftover.length} 条范围外发现没开成讨论，条目见独立验收评论`] : []),
           ...newNotes,
         ],
