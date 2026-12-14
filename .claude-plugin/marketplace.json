@@ -16,6 +16,11 @@
       "description": "为 issue 编制施工方案并在评审后修订：读背景、问清验收口径、逐条核实事实、定边界、写【方案编制】评论、发布前自审。当用户说「写方案」「编制方案」「出方案」「方案怎么写」「调整方案」「按评审意见修订」「修订稿」「把讨论收口成方案」「issue plan」时使用。"
     },
     {
+      "name": "issue-plan-review",
+      "source": "./plugins/issue-plan-review",
+      "description": "对 issue 里的方案做分级评审（P0/P1/P2 + 裁决 + 逐条回应表）、修订稿复审与客观终止判定，含 S6 gate 流程检查模式。当用户说「审查方案」「方案审查」「复审」「评审拍板」「这版方案行不行」「issue plan review」「流程检查」「做 gate」时使用。"
+    },
+    {
       "name": "skill-forge",
       "source": "./plugins/skill-forge",
       "description": "在 code-factory 仓库新增、改写或校验 Agent Skill。当用户说\"把这个流程沉淀成技能\"\"加一个 skill\"\"每次都要重复这套操作\"\"技能好像没被触发\"\"改一下某个技能\"时使用。"
