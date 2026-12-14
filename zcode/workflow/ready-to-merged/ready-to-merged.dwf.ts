@@ -606,7 +606,9 @@ function parseTailFields(body: string): Record<string, unknown> | null {
 function stripVerdictBlocks(text: string): string {
   return text.replace(/<!--verdict[\s\S]*?-->/g, "").replace(/\n{3,}/g, "\n\n").trim();
 }
-// 剥掉正文末尾 subagent 自写的 AI-Agent 署名行——程序追加的权威 footer 保持唯一。
+// 剥掉 subagent 原样输出、留在正文里的 AI-Agent 署名行——程序追加的权威 footer 保持唯一。末尾的自写署名
+// （含其上方的 --- 分隔线）整段剥掉；写在正文别处的独立署名行也去掉（模型爱把「AI-Agent: … ｜ 模型 …」
+// 写在开头，实跑 #114 的自审评论里就同时出现了自写署名和程序 footer）。
 function stripTrailingAgentFooter(text: string): string {
   const lines = text.split("\n");
   let end = lines.length;
@@ -620,7 +622,24 @@ function stripTrailingAgentFooter(text: string): string {
     while (end > 0 && lines[end - 1].trim() === "") end -= 1;
     if (end > 0 && /^-{3,}\s*$/.test(lines[end - 1].trim())) end -= 1;
   }
-  return lines.slice(0, end).join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  return stripAgentSignatureLines(lines.slice(0, end)).join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+// 围栏代码块之外、以 AI-Agent 起行的独立署名行去掉。两种保留：围栏里的（那是被引用的原文）；
+// 「AI-Agent: … 接手（…）」这种行（是在转述接手事实，不是署名）。
+function stripAgentSignatureLines(lines: string[]): string[] {
+  const out: string[] = [];
+  let fenced = false;
+  for (const line of lines) {
+    if (/^\s*(```|~~~)/.test(line)) {
+      fenced = !fenced;
+      out.push(line);
+    } else if (!fenced && /^\s*\*{0,2}AI-Agent\*{0,2}\s*[：:]/.test(line) && !/接手（/.test(line)) {
+      // 署名行：丢弃
+    } else {
+      out.push(line);
+    }
+  }
+  return out;
 }
 // 一条评论只留一个首行标签：subagent 爱在正文第一行再写一个标签行，发布前剥掉开头那行。
 function stripLeadingLabelLine(text: string): string {
@@ -2127,7 +2146,7 @@ function reviewAsk(round: number, firstInRun: boolean, priorText: string, eviden
     "",
     "审查内容（内容尺）：① diff 与验收标准逐条比对；② 测试是否真覆盖（bug 的复现测试是否真红过）；③ 是否越界（超出 issue 范围的改动）。",
     "定级（按动作，不按形容词）：P0＝挡合并、必修再审；P1＝修一次或转出、本轮必须闭合；P2＝自动转出、不进终止计数。宁可错放 P2 不虚标 P0。已定 P2 的条目不得原 id 升格重提；确有新事实够到锚点的，用新 id 另起条目并在 of 里填旧条目 id。上一轮提出、这一轮确认已闭合的条目不再列。",
-    "纪律：每条意见给位置（文件:行）、为什么错、可执行的一次性修法；P0 / P1 候选的事实断言自己用只读命令复现；另列「核对无误（抽查实录）」与「环境阻断（非本 PR 缺陷）」。",
+    "纪律：每条意见给位置（文件:行）、为什么错、可执行的一次性修法；P0 / P1 候选的事实断言自己用只读命令复现；另列「核对无误（抽查实录）」与「环境阻断（非本 PR 缺陷）」。修法要落在修订者做得到的事上：它不许发评论，但它的修订说明会由程序原样发到 PR——要求补证据就写「把证据写进修订说明」，不要写「自己发评论」；需要另一台设备或维护者本人才能做的验证，写明转出给维护者。",
     "",
     "输出格式：",
     "第一行是裁决行，形如「零 P0、P1 ×N → 退回修一次」或「零 P0、P1 全闭」；然后是评审正文（P0-1 / P1-1 / P2-1 编号，每条：标题 → 位置 → 为什么错 → 修法）；然后是隐藏清单（程序要读，GitHub 不渲染；没有发现也要输出空数组）：",
@@ -2156,6 +2175,7 @@ function fixAsk(reason: string, site: string): string {
     "要求：新提交用 Conventional Commits（fix(scope): 做了什么——为什么），每个提交末尾加 trailer「AI-Agent: zcode」，全部改动必须提交；禁止 push、禁止任何 gh 写命令、禁止 --no-verify；不碰施工红线（/v1/* 对外面、契约锁清单文件、kernel import lab、本仓 import 兄弟仓）；逐条说明怎么修的；修不了的如实写明原因，不要假装修好。",
     "如果给到了 rebase 任务：在 worktree 里执行 git rebase origin/main 并解决冲突，完成后不得留下进行中的 rebase。",
     "如果给的是门禁 / 钩子失败：修的是代码或测试本身，不得用 --no-verify、SKIP_PUSH_CHECK、放宽断言或删测试的方式过关。",
+    "关于「贴证据」类修法：你的修订说明会由程序原样发到 PR 上（标题【执行处置】S14 修订说明），你自己不许发评论。所以修法里要求「把证据贴到 PR」「发执行处置评论」的，把证据原文（命令、输出、时间、位置）写进这份修订说明就算完成，并在尾块 fixed 里列出该条。确实做不到的（需要第二台设备、需要维护者本人操作、需要改方案）如实写明并移交，列入 unfixed。",
     "",
     "输出：修订说明（逐条：改了什么、在哪、怎么验证）；末尾尾块：",
     "<!--verdict",

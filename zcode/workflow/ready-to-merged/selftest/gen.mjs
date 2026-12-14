@@ -95,6 +95,7 @@ const NAMES = [
   "parseTailFields",
   "stripVerdictBlocks",
   "stripTrailingAgentFooter",
+  "stripAgentSignatureLines",
   "stripLeadingLabelLine",
   "extractMarked",
   "stripMarked",

@@ -145,6 +145,13 @@ eq("clean/加粗署名行也剥", stripTrailingAgentFooter("正文\n**AI-Agent**
 eq("clean/加粗连冒号的署名行也剥", stripTrailingAgentFooter("正文\n**AI-Agent:** zcode"), "正文");
 eq("clean/正文中间提到AI-Agent不剥", stripTrailingAgentFooter("AI-Agent: zcode 接手（2026-12-13 10:00）。\n正文"), "AI-Agent: zcode 接手（2026-12-13 10:00）。\n正文");
 eq("clean/没有署名行时不动正文", stripTrailingAgentFooter("正文\n最后一行"), "正文\n最后一行");
+// 回归样例（实跑 essay-product #114 / PR #157 的自审评论）：模型把「AI-Agent: zcode ｜ 模型 …」写在第二行，
+// 原实现只剥末尾的署名，结果评论里同时有自写署名和程序 footer。
+eq("clean/写在开头的署名行也去掉", stripTrailingAgentFooter("基线：x@y\nAI-Agent: zcode ｜ 模型 xiaomi-mimo-token-plan/mimo-v2.6-pro\n\n**一、改了什么**\n正文"), "基线：x@y\n\n**一、改了什么**\n正文");
+eq("clean/围栏里的署名行是被引用的原文要保留", stripTrailingAgentFooter("提交 trailer：\n```\nAI-Agent: zcode\n```\n尾"), "提交 trailer：\n```\nAI-Agent: zcode\n```\n尾");
+eq("clean/转述接手事实的行不是署名", stripTrailingAgentFooter("AI-Agent: zcode 接手（2026-12-13 10:00）。\n正文"), "AI-Agent: zcode 接手（2026-12-13 10:00）。\n正文");
+eq("clean/列表项里提到的AI-Agent不动", stripTrailingAgentFooter("- 核对：提交带 AI-Agent 行\n- `AI-Agent: zcode`\n尾"), "- 核对：提交带 AI-Agent 行\n- `AI-Agent: zcode`\n尾");
+eq("clean/只去掉署名行本身不动相邻空行以外的内容", stripAgentSignatureLines(["甲", "  **AI-Agent:** zcode", "乙"]), ["甲", "乙"]);
 eq("clean/首行重复的标签行剥掉", stripLeadingLabelLine("【执行处置】S9 施工规划\n\n正文"), "正文");
 eq("clean/带标题井号的首行标签也剥", stripLeadingLabelLine("## 【情况说明】标题\n正文"), "正文");
 eq("clean/首行不是标签行时原样", stripLeadingLabelLine("评审基线：x\n【拍板记录】只是提及"), "评审基线：x\n【拍板记录】只是提及");
