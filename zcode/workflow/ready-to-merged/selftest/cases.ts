@@ -506,6 +506,25 @@ eq("resume/最新一条是转出登记时按它之前的路由尾块定起点", 
 eq("resume/不认识的阶段从门禁重跑", resumeStart([vc("S99")], "h1").start, "S11");
 eq("resume/按时间序取参与路由的尾块", tailsOf([vc("S13", { p0: 0 }), vc("transfer", {}), vc("S14", { round: 1 }), { body: "没有尾块", url: "" }]).map((t) => t["stage"]), ["S13", "S14"]);
 eq("resume/按阶段取评论", commentsOfStage(s13Comments, "S13").length, 2);
+// 续跑补登记不重复转出（实跑 #114 续跑后对着脚本复核发现）：转出登记的留痕与 S15 尾块回填已闭环的 P2，
+// 上一程开过讨论的条目不再开。
+eq(
+  "resume/从转出登记留痕与S15尾块回填已闭环的条目id",
+  transferredFromComments([
+    vc("S13", { round: 1 }),
+    vc("transfer", { round: 1, ids: ["P2-1", "P2-2"] }),
+    vc("S15", { mergeable: true, discussed: ["S15-1"], transferred: ["P2-2", "P2-3"] }),
+    vc("transfer", { ids: [] }),
+    { body: "没有尾块", url: "" },
+  ]),
+  ["P2-1", "P2-2", "P2-3"],
+);
+eq("resume/没有转出留痕则不回填", transferredFromComments([vc("S13", { round: 1, p2: 2 }), vc("S15", { mergeable: true, in_p2: 1 })]), []);
+eq(
+  "resume/上一程开过讨论的条目不再开",
+  undiscussedOutliers([mkFinding({ id: "S15-1", scope: "out", fix: "" }), mkFinding({ id: "S15-2", scope: "out", fix: "" })], ["S15-1"]).map((it) => it.id),
+  ["S15-2"],
+);
 // 出环前的修订轮数（修订满 3 轮仍不出环即 blocked，不升级模型）：数上一条 S15、或上一条出环的 S13 之后的 S14。
 eq("revise/出环前的S14轮数", reviseCountFromTails(tailsOf([vc("S13", { p1: 2 }), vc("S14", { round: 1 }), vc("S11", { gate: "PASS" }), vc("S13", { p1: 1 }), vc("S14", { round: 2 }), vc("S11", { gate: "PASS" }), vc("S13", { p1: 1 })])), 2);
 eq("revise/出环后重新计数", reviseCountFromTails(tailsOf([vc("S13", { p1: 2 }), vc("S14", { round: 1 }), vc("S11", { gate: "PASS" }), vc("S13", { p0: 0, p1: 0 }), vc("S15", { mergeable: true }), vc("S14", { round: 2 })])), 1);

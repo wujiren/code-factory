@@ -157,6 +157,8 @@ const NAMES = [
   "commentsOfStage",
   "resumeStart",
   "reviseCountFromTails",
+  "undiscussedOutliers",
+  "transferredFromComments",
   "handoffOwnerOf",
   "evidenceSummaryOf",
   "evidenceCommentFor",

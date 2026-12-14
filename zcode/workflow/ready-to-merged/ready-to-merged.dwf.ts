@@ -457,8 +457,9 @@ let planText = "";
 let evidenceFull: GateEvidence | null = null; // 本次运行 S11 实跑出的完整证据（开 PR 时贴到 PR 上）
 let todo: Finding[] = []; // 待处理清单：交给 S14 修订或 S10 返工的条目
 let knownP2: string[] = []; // 已定 P2 的条目 id 与标题（归一化）——防升格回锅
-let transferred: string[] = []; // 已转出的条目 id
-let discussed: string[] = []; // 已开讨论的条目 id
+let transferred: string[] = []; // 已转出的条目 id（续跑时从转出登记的留痕回填）
+let discussed: string[] = []; // 本次运行已开讨论的条目 id
+let discussedBefore: string[] = []; // 上一程已开讨论的条目 id（续跑时从 S15 尾块回填）——不重复开，也不占本次运行的上限
 let fixerReason = ""; // 本轮修订的直接原因（门禁失败输出 / rebase 冲突 / CI 红）
 let plannerSeq = 0;
 let builderSeq = 0;
@@ -1091,6 +1092,23 @@ function reviseCountFromTails(tails: Record<string, unknown>[]): number {
     if (st === "S14") since += 1;
   }
   return since;
+}
+// 还没开过讨论的范围外发现（上一程开过的与本程已开的都不再开）。
+function undiscussedOutliers(items: Finding[], done: string[]): Finding[] {
+  return items.filter((it) => !done.includes(it.id));
+}
+// 续跑时回填「已闭环的 P2」：内容审查的 P2 记在转出登记的留痕尾块（stage=transfer，不参与路由）的 ids，
+// 独立验收自己提的 P2 记在 S15 尾块的 transferred。不回填就会在续做收尾时重复开转办 task。
+function transferredFromComments(comments: PrCommentData[]): string[] {
+  const out: string[] = [];
+  for (const c of comments) {
+    const t = parseTailFields(c.body);
+    if (t === null) continue;
+    const stage = fieldStrOr(t, "stage", "");
+    const ids = stage === "transfer" ? readStringArray(t["ids"]) : stage === "S15" ? readStringArray(t["transferred"]) : [];
+    for (const id of ids) if (!out.includes(id)) out.push(id);
+  }
+  return out;
 }
 // 接手署名：接手评论形如「AI-Agent: <名> 接手（日期）…」。取最新一条，判断是否本 workflow。
 function handoffOwnerOf(comments: IssueCommentData[]): string {
@@ -2368,14 +2386,16 @@ async function ensureP2Transferred(): Promise<{ ok: boolean; lines: string[] }> 
   return res;
 }
 // 范围外发现开讨论（S15 定稿：不回退 PR）；开不出的原样带回，由调用方写进评论请人工转开。
+// 上一程已开过讨论的条目（续跑回填）不再开：续做收尾只补开没开成的。
 async function discussOutliers(items: Finding[], issueLink: string): Promise<{ lines: string[]; leftover: Finding[] }> {
   const lines: string[] = [];
   const leftover: Finding[] = [];
-  if (items.length === 0) return { lines, leftover };
+  const fresh = undiscussedOutliers(items, [...discussedBefore, ...discussed]);
+  if (fresh.length === 0) return { lines, leftover };
   const target = await discussTarget();
-  if (target === null) return { lines, leftover: items };
+  if (target === null) return { lines, leftover: fresh };
   const source = { model: MODELS.judge, base: prBaseline() };
-  for (const it of items) {
+  for (const it of fresh) {
     if (discussed.length >= DISCUSS_CAP_PER_RUN) {
       leftover.push(it);
       continue;
@@ -2718,10 +2738,11 @@ async function obtainGateNarrative(ev: GateEvidence): Promise<{ text: string } |
   if (got === null) return null;
   return { text: fitText(stripVerdictBlocks(got.body), 6000) };
 }
-async function closeTheBooks(items: Finding[], issueLink: string): Promise<{ p2Closed: boolean; lines: string[]; leftover: Finding[]; discussedNow: string[] }> {
+async function closeTheBooks(items: Finding[], issueLink: string): Promise<{ p2Closed: boolean; lines: string[]; leftover: Finding[]; discussedNow: string[]; transferredNow: string[] }> {
   const inP2 = items.filter((it) => it.scope === "in" && it.level === "P2" && !transferred.includes(it.id));
   const inRes = inP2.length > 0 ? await transferP2(inP2, `${prUrl} 的独立验收`, prUrl) : { ok: true, lines: [] };
   const before = discussed.length;
+  const transferredBefore = transferred.length;
   const disc = await discussOutliers(
     items.filter((it) => it.scope === "out"),
     issueLink,
@@ -2732,6 +2753,7 @@ async function closeTheBooks(items: Finding[], issueLink: string): Promise<{ p2C
     lines: [...inRes.lines, ...disc.lines, ...s13Res.lines],
     leftover: disc.leftover,
     discussedNow: discussed.slice(before),
+    transferredNow: transferred.slice(transferredBefore),
   };
 }
 
@@ -3063,10 +3085,11 @@ if (prHit !== null) {
   // 出环前的修订轮数回填（S15 退回施工不经 S14，不计入）
   reviseRounds = reviseCountFromTails(tails);
   s15Returns = tails.filter((t) => fieldStrOr(t, "stage", "") === "S15" && !fieldBoolOr(t, "mergeable", false)).length;
-  // 已开过讨论的范围外发现：续跑补登记时不重复开
+  // 已开过讨论的范围外发现、已闭环的 P2：续跑补登记时不重复开
   for (const t of tails) {
-    for (const id of readStringArray(t["discussed"])) if (!discussed.includes(id)) discussed.push(id);
+    for (const id of readStringArray(t["discussed"])) if (!discussedBefore.includes(id)) discussedBefore.push(id);
   }
+  for (const id of transferredFromComments(pr0.comments)) if (!transferred.includes(id)) transferred.push(id);
   if (start === "S14") {
     const last = s13s[s13s.length - 1];
     if (last !== undefined) todo = (parseFindings(last.body) ?? []).filter(isBlocking);
@@ -3699,7 +3722,7 @@ while (queue.length > 0) {
     // ② 独立验收：全新上下文、只读、输入白名单；同一 HEAD 已有「可合并」结论的续跑不重判
     let mergeable = true;
     let blocking: Finding[] = [];
-    let books = { p2Closed: true, lines: [] as string[], leftover: [] as Finding[], discussedNow: [] as string[] };
+    let books = { p2Closed: true, lines: [] as string[], leftover: [] as Finding[], discussedNow: [] as string[], transferredNow: [] as string[] };
     const newNotes: string[] = [];
     const prior = mergeableVerdictFor(prNow.comments, prHead);
     if (prior !== null) {
@@ -3803,6 +3826,7 @@ while (queue.length > 0) {
           out: outN,
           waived,
           discussed: books.discussedNow,
+          transferred: books.transferredNow,
           head: prHead,
           branch,
         }),
