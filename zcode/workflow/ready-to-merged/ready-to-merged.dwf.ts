@@ -27,12 +27,14 @@ args:
 //   HEAD:refs/heads/<任务分支>，改写过历史才用 --force-with-lease 并带旧远端 sha 做租约），
 //   不提供合并命令，不碰 main 与共享分支，不用 --no-verify；提交内容经程序扫描
 //   （.env / 密钥 / 数据文件 / >5 MB 二进制一律打回，契约锁清单文件与 /v1/* 命中即停点交人）。
-// - 门禁是确定性闸门：S11 的 typecheck / test / check 由 world.run 实跑，证据是原始输出
-//   的尾部，不经过任何模型转述（#21 降级表第三节约束 2 的程序化形态）。
+// - 门禁是确定性闸门：S11 的 typecheck / test / check 由 world.run 实跑，路由只认退出码；证据是原始输出
+//   的尾部（#21 降级表第三节约束 2）。阶段表给 S11 配的模型（Flash / MiMo / Flash）只读原始输出写证据
+//   说明，尾块 gate 与退出码对账，对不上不路由。
 // - 独立性靠输入隔离：S13 不读 S9 的清单；S15 不读 PR 评论与裁决正文，只看 issue 方案与
 //   最终代码（#21「S15 功能定稿」）。
 // - 真相源是 PR 头：续跑按 PR 评论里最新的 verdict 尾块定起点，HEAD 与记录不同就从 S11 重跑
 //   （#21 配套规则 5）。
+// - 修订不升级模型：出环前修订满 3 轮仍不出环即 status:blocked（维护者 2026-12-14 定）。
 // ============================================================================
 
 // ────────────────────────── 参数收窄 ──────────────────────────
@@ -113,9 +115,9 @@ interface GenModelRow {
 // 保持一行一个条目、字段顺序固定：modelId、level、purpose）。
 type ModelRole = "build" | "mimo" | "glmHigh" | "judge";
 const ROLE_SPECS: Record<ModelRole, { modelId: string; level: string; purpose: string }> = {
-  build: { modelId: "GLM-5.3-Flash", level: "high", purpose: "S10 施工 / S14 修订（正常档）" },
-  mimo: { modelId: "mimo-v2.6-pro", level: "enabled", purpose: "S9 / S12 / S13（正常档）；Flash 缺档时的施工与修订" },
-  glmHigh: { modelId: "GLM-5.4", level: "high", purpose: "S9 / S12 / S13 的降级替代；修订升级链的终点" },
+  build: { modelId: "GLM-5.3-Flash", level: "high", purpose: "S10 施工 / S11 门禁证据 / S14 修订（正常档）" },
+  mimo: { modelId: "mimo-v2.6-pro", level: "enabled", purpose: "S9 / S12 / S13（正常档）；Flash 缺档时的施工、门禁证据与修订" },
+  glmHigh: { modelId: "GLM-5.4", level: "high", purpose: "S9 / S12 / S13 的降级替代" },
   judge: { modelId: "GLM-5.4", level: "max", purpose: "S15 独立验收（恒为 GLM-5.4，不可替代）" },
 };
 const ROLE_ALLOWED_KINDS: Record<ModelRole, AccountKind[]> = {
@@ -176,21 +178,19 @@ function chosenOf(row: GenModelRow, role: ModelRole): ChosenModel {
 function pickProblem(p: AccountPick): string {
   return p.ok ? "" : p.problem;
 }
-// 三档归属（#21「模型分工与降级表」）：
-// - 正常：施工 Flash，S9 / S12 / S13 MiMo，S15 GLM-5.4；
-// - Flash 不可用：施工与修订 MiMo，S9 / S12 MiMo，S13 改 GLM-5.4（施工者 ≠ 审查者）；
-// - MiMo 不可用：S9 / S12 / S13 改 GLM-5.4，S15 仍 GLM-5.4（独立性靠输入隔离）。
+// 三档归属（#21「模型分工与降级表」；维护者 2026-12-14 定：三种情况都按表实施）：
+// - 正常：S10 / S11 / S14 用 Flash，S9 / S12 / S13 用 MiMo，S15 用 GLM-5.4；
+// - Flash 不可用：S10 / S11 / S14 改 MiMo，S9 / S12 仍 MiMo，S13 改 GLM-5.4（施工者 ≠ 审查者）；
+// - MiMo 不可用：S9 / S12 / S13 改 GLM-5.4，S10 / S11 / S14 仍 Flash，S15 仍 GLM-5.4（独立性靠输入隔离）。
 // 两个以上同时不可用只剩一个模型 → 入口即停（独立审查在结构上不可能存在）；
-// S15 恒为 GLM-5.4，缺了同样入口即停。ladder 是修订升级链（配套规则 2：修订 3 轮仍不出环
-// → 施工升级到下一档），到顶仍不出环才 blocked。
+// S15 恒为 GLM-5.4，缺了同样入口即停。修订不升级模型：修订满 REVISE_CAP 轮仍不出环即 blocked。
 type TierName = "normal" | "flashMissing" | "mimoMissing";
 interface TierSel {
   tier: TierName;
-  build: ChosenModel;
-  planner: ChosenModel;
-  reviewer: ChosenModel;
-  judge: ChosenModel;
-  ladder: ChosenModel[];
+  build: ChosenModel; // S10 / S11 / S14
+  planner: ChosenModel; // S9 / S12
+  reviewer: ChosenModel; // S13
+  judge: ChosenModel; // S15
   notes: string[];
 }
 type TierResult = { ok: true; sel: TierSel } | { ok: false; problems: string[] };
@@ -203,10 +203,6 @@ function selectTier(rows: GenModelRow[]): TierResult {
   const glmHigh = selectAccountFor("glmHigh", rows);
   const judge = selectAccountFor("judge", rows);
   if (judge.ok && flash.ok && mimo.ok) {
-    const ladder = glmHigh.ok
-      ? [chosenOf(flash.row, "build"), chosenOf(mimo.row, "mimo"), chosenOf(glmHigh.row, "glmHigh")]
-      : [chosenOf(flash.row, "build"), chosenOf(mimo.row, "mimo")];
-    const notes = glmHigh.ok ? [] : [`清单里没有可用的 GLM-5.4$high，修订升级链止于 MiMo（${pickProblem(glmHigh)}）`];
     return {
       ok: true,
       sel: {
@@ -215,8 +211,7 @@ function selectTier(rows: GenModelRow[]): TierResult {
         planner: chosenOf(mimo.row, "mimo"),
         reviewer: chosenOf(mimo.row, "mimo"),
         judge: chosenOf(judge.row, "judge"),
-        ladder,
-        notes,
+        notes: [],
       },
     };
   }
@@ -229,9 +224,8 @@ function selectTier(rows: GenModelRow[]): TierResult {
         planner: chosenOf(mimo.row, "mimo"),
         reviewer: chosenOf(glmHigh.row, "glmHigh"),
         judge: chosenOf(judge.row, "judge"),
-        ladder: [chosenOf(mimo.row, "mimo"), chosenOf(glmHigh.row, "glmHigh")],
         notes: [
-          `清单里没有可用的 GLM-5.3-Flash（${flash.problem}），按「Flash 不可用」档：施工与修订改走 ${chosenId(mimo.row, "mimo")}，内容审查改走 ${chosenId(glmHigh.row, "glmHigh")}`,
+          `清单里没有可用的 GLM-5.3-Flash（${flash.problem}），按「Flash 不可用」档：施工、门禁证据与修订改走 ${chosenId(mimo.row, "mimo")}，内容审查改走 ${chosenId(glmHigh.row, "glmHigh")}`,
         ],
       },
     };
@@ -245,7 +239,6 @@ function selectTier(rows: GenModelRow[]): TierResult {
         planner: chosenOf(glmHigh.row, "glmHigh"),
         reviewer: chosenOf(glmHigh.row, "glmHigh"),
         judge: chosenOf(judge.row, "judge"),
-        ladder: [chosenOf(flash.row, "build"), chosenOf(glmHigh.row, "glmHigh")],
         notes: [`清单里没有可用的 mimo-v2.6-pro（${mimo.problem}），按「MiMo 不可用」档：S9 / S12 / S13 改走 ${chosenId(glmHigh.row, "glmHigh")}`],
       },
     };
@@ -267,7 +260,7 @@ function selectTier(rows: GenModelRow[]): TierResult {
 // ────────────────────────── 常量与阈值 ──────────────────────────
 // 阈值只放在脚本控制流里，不插进 ask 文本（改阈值不重写 prompt、不冲缓存）。
 const ALL_TYPES: string[] = ["bug", "feature", "task", "chore", "docs"];
-const REVISE_CAP = 3; // 每个模型档的修订轮次上限（配套规则 2：超过即升级施工模型）
+const REVISE_CAP = 3; // 修订轮次上限（#21 配套规则 2 的上限）：满 3 轮仍不出环即 blocked，不升级模型（维护者 2026-12-14 定）
 const STEP_CAP = 60; // 调度循环硬上限
 const CMD_RETRY_CAP = 3; // 幂等命令最多 3 次尝试
 const COMMENT_RETRY_CAP = 3; // 发评论最多 3 次尝试（每次重试前先按指纹查重）
@@ -293,10 +286,15 @@ const SH_PATH_PREFIX = 'export PATH="$HOME/Library/pnpm:/opt/homebrew/bin:/usr/l
 // CI 替代证据的补跑项：CI 步骤里有、而 pnpm check 没带上的门禁（#65 点名两项），按 package.json 是否有脚本取舍
 const SUPPLEMENT_SCRIPTS: string[] = ["test:coverage", "knip"];
 const EVIDENCE_RAW_CHARS = 12_000; // 每条命令贴进评论的原始输出尾部上限
+const GATE_ASK_PASS_CHARS = 2_000; // 门禁证据员看得到的输出尾部：通过的命令只给结尾（没有失败可读）
+const GATE_ASK_FAIL_CHARS = 12_000; // 失败的命令给足失败现场
 const COMMENT_TEXT_MAX_CHARS = 48_000; // GitHub 评论上限 65,536 字符，给标题 / footer / 尾块留余量
-// 本地 pre-push 钩子的拒推行：拒推 + 质量门未过 = 内容问题（回 S14）；其余拒推原因不是修订能解决的
+// 本地 pre-push 钩子的拒推行：拒推 + 质量门未过 = 内容问题（回 S14）；其余拒推原因不是修订能解决的。
+// 质量门的措辞三仓不同：essay_to_video 是「typecheck:all 未通过 / test:all 未通过」，essay-bulk 是
+// 「typecheck 未通过 / test 未通过」，essay-product 是「typecheck 未通过 / unit 测试未通过」；essay-bulk
+// 推送触及 Python / embed-kit 时另跑 A 层门禁（「embed-kit A 层门禁未通过」），同属内容问题。
 const HOOK_REJECT = /\[pre-push\] 拒绝推送/;
-const HOOK_QUALITY = /typecheck:all 未通过|test:all 未通过|未安装依赖/;
+const HOOK_QUALITY = /typecheck(?::all)? 未通过|test(?::all)? 未通过|unit 测试未通过|embed-kit A 层门禁未通过|未安装依赖/;
 const AGENT_LABEL = "ZCode（ready-to-merged workflow）";
 const FINGERPRINT_PREFIX = "<!--wf-fp:";
 const PLAN_BEGIN = "<!--plan-begin-->";
@@ -447,8 +445,7 @@ interface ResumePlan {
 let baseline = "main@未知";
 let steps = 0;
 let reviewRound = 0; // S13 已发评论的轮数（跨运行按 PR 评论续号）
-let reviseRounds = 0; // 当前模型档内已修订的轮数
-let ladderIndex = 0; // 修订升级链的当前档
+let reviseRounds = 0; // 出环前已修订的轮数（S13 裁决零 P0 + P1 全闭即出环、清零）
 let s15Returns = 0;
 let wtPath = "";
 let branch = "";
@@ -865,6 +862,20 @@ function commitSubjectProblem(subject: string): string {
   if (/^(feat|fix|docs|test|refactor|chore)(\([^)\s]+\))?: \S.+/.test(subject)) return "";
   return `提交标题不符合 Conventional Commits：${subject}`;
 }
+// 提交署名（协作规范 §11）：每个提交末尾要有 trailer「AI-Agent: <工具>」——所有 agent 共用维护者的
+// GitHub 身份，这是区分谁做的唯一手段。入参是 git log --format=@@C@@%h %s%n%b 的输出，每段一个提交。
+function commitTrailerProblems(logText: string): string[] {
+  const out: string[] = [];
+  for (const chunk of logText.split("@@C@@")) {
+    if (chunk.trim() === "") continue;
+    if (!/^AI-Agent\s*:\s*\S/m.test(chunk)) out.push(`提交「${chunk.trim().split("\n")[0].trim()}」末尾缺少 trailer「AI-Agent: zcode」`);
+  }
+  return out;
+}
+async function branchTrailerProblems(): Promise<string[]> {
+  const r = await runGit("读提交署名", ["-C", wtPath, "log", "--format=@@C@@%h %s%n%b", "--no-merges", "origin/main..HEAD"]);
+  return r.exitCode === 0 ? commitTrailerProblems(r.stdout) : ["读不到分支上提交的完整信息，无法确认提交署名"];
+}
 // bug 的先红后绿：分支历史里新增过 it.fails( ，且到 HEAD 为止新增数等于删除数（修复提交把它翻回 it）。
 // git log 的补丁是「新提交在前」，这里不依赖顺序，只看净增减——仍是启发式：只认得出字面 it.fails( 的增删。
 function bugRedGreenProblems(logPatch: string): string[] {
@@ -1049,6 +1060,18 @@ function resumeStart(comments: PrCommentData[], head: string): ResumePlan {
       : { start: "S10", note: "上一轮独立验收退回了范围内的 P0 / P1，回施工" };
   }
   return { start: "S11", note: `不认识的尾块阶段「${stage}」，从本地门禁重跑` };
+}
+// 续跑时回填修订轮数：数上一条 S15 尾块、或上一条「零 P0 + P1 全闭」的 S13 尾块（出环）之后的 S14 轮数——
+// 与运行中「出环即清零」同一口径。S15 退回施工走 S10，不经 S14，所以不计入。
+function reviseCountFromTails(tails: Record<string, unknown>[]): number {
+  let since = 0;
+  for (let i = tails.length - 1; i >= 0; i--) {
+    const st = fieldStrOr(tails[i], "stage", "");
+    if (st === "S15") break;
+    if (st === "S13" && fieldIntOr(tails[i], "p0", 0) === 0 && fieldIntOr(tails[i], "p1", 0) === 0) break;
+    if (st === "S14") since += 1;
+  }
+  return since;
 }
 // 接手署名：接手评论形如「AI-Agent: <名> 接手（日期）…」。取最新一条，判断是否本 workflow。
 function handoffOwnerOf(comments: IssueCommentData[]): string {
@@ -1668,7 +1691,7 @@ async function installIfMissing(): Promise<{ ok: boolean; note: string }> {
   if (probe.exitCode !== 1) return { ok: false, note: `检查 node_modules 的命令没有正常结束：${probe.stderr.slice(-300)}` };
   log("任务 worktree 没有 node_modules：先 pnpm install --frozen-lockfile（不入库）");
   const r = await withRetry("安装依赖", (label) => runSh(label, `${SH_PATH_PREFIX}; pnpm -C '${wtPath}' install --frozen-lockfile`, INSTALL_TIMEOUT_MS));
-  return r.exitCode === 0 ? { ok: true, note: "已安装依赖" } : { ok: false, note: `pnpm install 重试后仍失败（退出码 ${r.exitCode}）：${r.stderr.slice(-600)}` };
+  return r.exitCode === 0 ? { ok: true, note: "已安装依赖" } : { ok: false, note: `pnpm install 失败（瞬时错误已自动退避重试；退出码 ${r.exitCode}）：${r.stderr.slice(-600)}` };
 }
 // S11 的三道门（#21 阶段表）：typecheck:all → test:all → pnpm check。哪个仓没有前两个脚本
 // 就不跑（essay-bulk / essay-product 的 package.json 里没有），pnpm check 是全量门禁。
@@ -1732,6 +1755,39 @@ function gateFailureText(cmds: GateCmd[]): string {
     .filter((c) => c.exitCode !== 0)
     .map((c) => `「${c.name}」退出码 ${c.exitCode}。输出尾部：\n\`\`\`text\n${c.tail.slice(-6000)}\n\`\`\``)
     .join("\n\n");
+}
+// S11 的模型调用（阶段表：门禁证据由 Flash 写；Flash 不可用时 MiMo；MiMo 不可用时 Flash）。程序已经实跑
+// 完门禁并留下原始输出，模型只读输出写证据说明——喂给它的输出尾部按结论取舍：通过的命令只给结尾
+// （没有失败可读），失败的命令给足失败现场。
+function gateAskText(ev: GateEvidence, baseSha: string): string {
+  return [
+    `${repo}#${issueRef} 的任务分支 ${branch}（HEAD ${ev.head.slice(0, 8)}，基线 main@${baseSha.slice(0, 8)}）的本地门禁已由程序实跑完毕，结果如下。`,
+    "",
+    "【门禁结果（程序截取的原始输出尾部）】",
+    ...ev.cmds.map(
+      (c) =>
+        `### ${c.name}（退出码 ${c.exitCode}，耗时 ${c.seconds}s${c.rejected ? "，命令超时或被拒" : ""}）\n\n\`\`\`text\n${c.tail.slice(-(c.exitCode === 0 ? GATE_ASK_PASS_CHARS : GATE_ASK_FAIL_CHARS))}\n\`\`\``,
+    ),
+    "",
+    "任务：写一份如实的门禁证据说明（Markdown）：",
+    "1. 第一行一句话结论：本地门禁 PASS 或 FAIL（与退出码一致——任何一条命令退出码非 0 就是 FAIL，全部为 0 才是 PASS）。",
+    "2. 逐命令一行：命令、退出码、耗时、结论。",
+    "3. 失败的命令逐个列出失败用例名 / 首条错误（文件:行），并判断是内容问题（代码或测试本身）还是环境阻断（依赖缺失、端口占用、网络、超时），给出该修哪里的线索。",
+    "只依据上面给的输出，不臆测；PASS 时不要编造警告，第 3 点写「无」。",
+    "",
+    "输出格式：证据说明正文；最后尾块：",
+    "<!--verdict",
+    '{"gate": "PASS", "contentFailures": ["…"], "envBlocked": ""}',
+    "-->",
+    '字段说明：gate＝"PASS" 或 "FAIL"；contentFailures＝属于内容问题（代码或测试本身）的失败摘要，没有写 []；envBlocked＝环境阻断说明，没有写空串。',
+  ].join("\n");
+}
+// 尾块与程序结果的对账：gate 必须等于程序按退出码得出的结论（任何一条非 0 即 FAIL）——路由只认退出码。
+function gateNarrativeProblems(fields: Record<string, unknown>, ev: GateEvidence): string[] {
+  const gate = fieldStrOr(fields, "gate", "");
+  const truth = ev.passed ? "PASS" : "FAIL";
+  if (gate !== "PASS" && gate !== "FAIL") return ["尾块 gate 只能是 PASS 或 FAIL"];
+  return gate === truth ? [] : [`尾块 gate=${gate} 与程序的退出码结论（${truth}）不一致——结论以退出码为准，请对齐后再输出`];
 }
 // PR 评论里对应指定 HEAD 的本地门禁通过证据（续跑时内存里没有，从留痕回填）。
 function evidenceCommentFor(comments: PrCommentData[], head: string): PrCommentData | null {
@@ -1856,9 +1912,10 @@ async function builderChecks(isBug: boolean): Promise<string[]> {
     if (lp.exitCode !== 0) out.push("读不到测试文件的提交补丁，无法确认 bug 的先红后绿");
     else out.push(...bugRedGreenProblems(lp.stdout));
   }
+  out.push(...(await branchTrailerProblems()));
   return out;
 }
-// 修订结果的程序校验：改动全部提交、没有留在中间态的 rebase。
+// 修订结果的程序校验：改动全部提交、没有留在中间态的 rebase、新提交带署名 trailer。
 async function fixerChecks(): Promise<string[]> {
   const out: string[] = [];
   const dirty = await dirtyLines();
@@ -1867,6 +1924,7 @@ async function fixerChecks(): Promise<string[]> {
   if (st.exitCode === 0 && /rebase in progress|You are currently rebasing/.test(st.stdout)) {
     out.push("worktree 里还留着进行中的 rebase——必须完成，或 git rebase --abort 回到干净状态，不得留在中间态");
   }
+  out.push(...(await branchTrailerProblems()));
   return out;
 }
 // ────────────────────────── 运行期状态（主流程用） ──────────────────────────
@@ -1884,9 +1942,10 @@ let evidenceHead = ""; // 本地门禁证据对应的 HEAD
 let evidenceText = ""; // 本地门禁证据摘要（命令 / 退出码 / 耗时），喂给后续节点
 let gateBaseSha = ""; // 跑门禁时变基到的 origin/main（CI「基线同为红」要比对的提交）
 let s15Items: Finding[] = []; // 最近一轮独立验收的条目（出口汇报用）
-let ladderSize = 0; // 修订升级链的档数
 let ciLabel = ""; // 转 Ready 时采用的 CI 结论口径
 let gateNotes: string[] = []; // 红线扫描的提示（不拦截），随门禁证据贴到 PR 上
+let gaterSeq = 0;
+let gateNarrativeText = ""; // S11 模型写的门禁证据说明（随 S11 证据贴到 PR 上）
 
 // ────────────────────────── subagent persona ──────────────────────────
 const PLANNER_SYSTEM = [
@@ -1896,7 +1955,7 @@ const PLANNER_SYSTEM = [
 ].join("");
 const BUILDER_SYSTEM = [
   "你是施工者：在指定 worktree 里按施工规划写代码与测试，严格按仓库的 AGENTS.md 与实现手册施工。",
-  "纪律：按步提交；Conventional Commits 中文描述 type(scope): 做了什么——为什么；每个提交能独立通过 typecheck；全部改动必须提交；只动 worktree 内的文件；禁止 push、禁止任何 gh 写命令、禁止 --no-verify；禁止提交 .env、密钥、数据文件与大二进制。",
+  "纪律：按步提交；Conventional Commits 中文描述 type(scope): 做了什么——为什么，每个提交末尾加 trailer「AI-Agent: zcode」；每个提交能独立通过 typecheck；全部改动必须提交；只动 worktree 内的文件；禁止 push、禁止任何 gh 写命令、禁止 --no-verify；禁止提交 .env、密钥、数据文件与大二进制。",
   "红线（碰到就停，不要绕）：需要改 engine-service /v1/* 对外面或契约锁清单文件；需要 kernel import lab 或本仓 import 兄弟仓；方案与现场矛盾到无法开工——把已完成的工作提交好，在尾块 redLine 里写明。",
   "如果某项检查不可能通过，或指令互相矛盾，如实说明并停下，不要伪造通过。回答末尾必须有 <!--verdict ...--> 尾块，没有视为未完成。",
 ].join("");
@@ -1911,7 +1970,7 @@ const REVIEWER_SYSTEM = [
   "回答第一行是裁决行；末尾必须有 <!--verdict ...--> 尾块，没有视为未完成。",
 ].join("");
 const FIXER_SYSTEM = [
-  "你是修订者：只按给到的清单修订，清单之外的改动视为越界（下一轮审查会挡回）。在指定 worktree 里改，新提交用 Conventional Commits（fix(scope): 做了什么——为什么），全部改动必须提交；禁止 push、禁止任何 gh 写命令、禁止 --no-verify；不碰施工红线。",
+  "你是修订者：只按给到的清单修订，清单之外的改动视为越界（下一轮审查会挡回）。在指定 worktree 里改，新提交用 Conventional Commits（fix(scope): 做了什么——为什么），每个提交末尾加 trailer「AI-Agent: zcode」，全部改动必须提交；禁止 push、禁止任何 gh 写命令、禁止 --no-verify；不碰施工红线。",
   "逐条如实说明怎么修的；修不了的写明原因，不要假装修好。如果某项修不了或指令互相矛盾，如实说明。回答末尾必须有 <!--verdict ...--> 尾块，没有视为未完成。",
 ].join("");
 const JUDGE_SYSTEM = [
@@ -1919,6 +1978,11 @@ const JUDGE_SYSTEM = [
   "只读工作：禁止执行任何 gh / git 写命令，禁止改任何文件，禁止读 PR 评论、评审正文与自审（输入只限任务里给的材料）。",
   "发现按「是否在 issue 范围内」分流，不按「是否新提出」分流：范围内的 P0 / P1 退回施工；范围内的 P2 开新 issue；范围外的发现只开讨论、不回退本 PR。issue 没写但你觉得该做的一律算范围外，不挡回。只提具体、可执行、值得单独处理的发现；泛泛的改进感想不要列。",
   "内容审查已定的条目不重新定级，只有确实不需要修的才列进 waived 并写明理由。回答第一行是明文结论；末尾必须有 <!--verdict ...--> 尾块。拿不准就如实报，不要放水。",
+].join("");
+const GATER_SYSTEM = [
+  "你是门禁证据员：程序已经在任务 worktree 里实跑完本地门禁，把每条命令的退出码与原始输出尾部交给你。你只读这些结果，写一份如实的门禁证据说明：逐命令结论；失败的列出失败用例名与首条错误，并判断是内容问题（代码或测试本身）还是环境阻断（依赖缺失、端口占用、网络、超时）。",
+  "只读工作：禁止改任何文件，禁止执行任何 gh / git 写命令，不要重跑全量门禁（程序已跑，退出码即结论）。结论必须与程序给的退出码一致：任何一条命令退出码非 0 就是 FAIL，全部为 0 才是 PASS。",
+  "如果材料自相矛盾或看不懂，如实说明并停下，不要编。回答末尾必须有 <!--verdict ...--> 尾块，没有视为未完成。",
 ].join("");
 
 // ────────────────────────── ask 文本 ──────────────────────────
@@ -1977,7 +2041,7 @@ function builderAsk(site: string, plan: string, returned: Finding[]): string {
     issueType === "bug"
       ? "2. 这是 bug：先写复现测试并在本地跑红确认，把复现测试单独提交并标 it.fails；修复提交把它翻回 it；最终测试为绿。"
       : "2. 先确认 issue 里的验收标准，再按清单实现，并为每条验收配测试。",
-    "3. 提交规范：Conventional Commits 中文描述 type(scope): 做了什么——为什么；每个提交能独立通过 typecheck；按步拆分提交，不堆成一个提交。",
+    "3. 提交规范：Conventional Commits 中文描述 type(scope): 做了什么——为什么，每个提交末尾加 trailer「AI-Agent: zcode」（协作规范 §11）；每个提交能独立通过 typecheck；按步拆分提交，不堆成一个提交。",
     "4. 全部改动必须提交（不留未提交改动）；禁止 push（推送由程序执行）；禁止任何 gh 写命令；禁止 --no-verify；只动 worktree 内的文件；禁止提交 .env、密钥、数据文件与大二进制。",
     "5. 红线（碰到就停，不要绕）：需要改 engine-service /v1/* 对外面或契约锁清单文件；需要 kernel import lab 或本仓 import 兄弟仓；方案与现场矛盾到无法开工。遇到红线：把已完成的工作提交好，在尾块 redLine 里写明。",
     "6. worktree 的环境准备（.env、测试夹具软链等）按仓库手册做，一律不入库；依赖没装就先 pnpm install。提交前自己跑定向测试与 typecheck 确认；全量门禁由程序在你之后执行，不必自己跑全量。",
@@ -2089,7 +2153,7 @@ function fixAsk(reason: string, site: string): string {
     "【现场】",
     site,
     "",
-    "要求：新提交用 Conventional Commits（fix(scope): 做了什么——为什么），全部改动必须提交；禁止 push、禁止任何 gh 写命令、禁止 --no-verify；不碰施工红线（/v1/* 对外面、契约锁清单文件、kernel import lab、本仓 import 兄弟仓）；逐条说明怎么修的；修不了的如实写明原因，不要假装修好。",
+    "要求：新提交用 Conventional Commits（fix(scope): 做了什么——为什么），每个提交末尾加 trailer「AI-Agent: zcode」，全部改动必须提交；禁止 push、禁止任何 gh 写命令、禁止 --no-verify；不碰施工红线（/v1/* 对外面、契约锁清单文件、kernel import lab、本仓 import 兄弟仓）；逐条说明怎么修的；修不了的如实写明原因，不要假装修好。",
     "如果给到了 rebase 任务：在 worktree 里执行 git rebase origin/main 并解决冲突，完成后不得留下进行中的 rebase。",
     "如果给的是门禁 / 钩子失败：修的是代码或测试本身，不得用 --no-verify、SKIP_PUSH_CHECK、放宽断言或删测试的方式过关。",
     "",
@@ -2284,7 +2348,7 @@ function findingsForReport(items: Finding[]): Record<string, string>[] {
 
 // ────────────────────────── 停点与出口 ──────────────────────────
 function attemptsSummary(): string {
-  return `steps=${steps}，reviewRounds=${reviewRound}，reviseRounds=${reviseRounds}（施工模型档 ${ladderIndex + 1}/${ladderSize}），s15Returns=${s15Returns}`;
+  return `steps=${steps}，reviewRounds=${reviewRound}，reviseRounds=${reviseRounds}，s15Returns=${s15Returns}`;
 }
 function stopPointLine(): string {
   const prPart = prExists ? `PR #${prNumber}${prUrl === "" ? "" : `（${prUrl}）`}` : "尚未开 PR";
@@ -2434,21 +2498,15 @@ function taskShScript(force: boolean): string {
   return `${SH_PATH_PREFIX}; cd '${checkout}' && AGENT_NAME='${AGENT_LABEL}' scripts/collab/task.sh new ${issueRef}${force ? " --force" : ""}`;
 }
 // 回修订：S14 → S11 重跑门禁 → 进（增量）内容审查 → 独立验收；S12 不重复（PR 没开时才补开）。
-// 修订轮次上限（配套规则 2）在这里统一把关：当前施工模型档已修订满 REVISE_CAP 轮仍要再修 → 先升一档
-// （不停人：这是模型能力问题，不该打 blocked）；已在修订升级链顶档 → 返回 blocked 出口（协作规范
-// §10：同一问题修订 / 测试失败超过 3 次 → 停，issue 留言 + status:blocked）。返回 null 表示已排进队列。
+// 修订轮次上限（#21 配套规则 2 的上限 3 轮）在这里统一把关：出环前已修订满 REVISE_CAP 轮仍要再修 →
+// blocked 出口，不升级模型（维护者 2026-12-14 定；AGENTS.md 禁止清单：同一问题尝试超过 3 次仍失败 → 停，
+// issue 留言 + status:blocked）。返回 null 表示已排进队列。
 async function routeToRevise(what: string, blockLines: string[]): Promise<Record<string, unknown> | null> {
   if (reviseRounds >= REVISE_CAP) {
-    const top = TIER.ladder[TIER.ladder.length - 1].id;
-    if (ladderIndex >= TIER.ladder.length - 1) {
-      return await enterBlocked(`${what}：施工模型已修订 ${REVISE_CAP} 轮仍未通过，且已是修订升级链的顶档（${top}）`, [
-        ...blockLines,
-        "同一问题修订 / 测试失败超过 3 轮 → 停（协作规范 §10）；换个思路或由维护者接手后，摘掉 blocked 重跑。",
-      ]);
-    }
-    ladderIndex += 1;
-    reviseRounds = 0;
-    log(`${what}：当前施工模型档修订 ${REVISE_CAP} 轮仍未通过，升级为 ${TIER.ladder[ladderIndex].id} 接手（配套规则 2，不停人）`);
+    return await enterBlocked(`${what}：出环前已修订 ${reviseRounds} 轮仍不出环`, [
+      ...blockLines,
+      `修订轮次上限 ${REVISE_CAP} 轮（#21 配套规则 2），修订不升级模型（维护者 2026-12-14 定）；同一问题尝试超过 3 次仍失败 → 停（AGENTS.md 禁止清单）。换个思路或由维护者接手后，摘掉 blocked 重跑，每次重跑再给一轮修订。`,
+    ]);
   }
   queue = prExists ? ["S14", "S11", "S13", "S15"] : ["S14", "S11", "S12", "S13", "S15"];
   return null;
@@ -2538,6 +2596,15 @@ function mergeableVerdictFor(comments: PrCommentData[], head: string): PrComment
 }
 async function postEvidenceComment(ev: GateEvidence): Promise<string> {
   const body = [
+    ...(gateNarrativeText === ""
+      ? []
+      : [
+          "门禁证据说明（S11 模型只读下面的原始输出写成的；结论以程序记录的退出码为准）：",
+          "",
+          gateNarrativeText,
+          "",
+        ]),
+    "程序记录（退出码即结论；以下未经模型转述）：",
     ...evidenceSummaryLines(ev),
     ...(gateNotes.length > 0 ? ["", "提示（程序不拦截，请合并前过目）：", ...gateNotes.map((n) => `- ${n}`)] : []),
     ...evidenceRawLines(ev),
@@ -2550,7 +2617,29 @@ async function postEvidenceComment(ev: GateEvidence): Promise<string> {
     base: gateBaseSha,
     cmds: ev.cmds.map((c) => c.name),
   });
-  return await postCommentTo("pr", "【执行处置】S11 本地门禁证据（PASS）", body, "程序（无模型调用）", `${ev.branch}@${ev.head.slice(0, 8)}`, tail);
+  return await postCommentTo("pr", "【执行处置】S11 本地门禁证据（PASS）", body, gateNarrativeText === "" ? "程序（无模型调用）" : MODELS.build, `${ev.branch}@${ev.head.slice(0, 8)}`, tail);
+}
+// S11 的模型调用：门禁证据员读原始输出写证据说明；尾块 gate 与程序的退出码对账，两次都对不上或取不到 → null。
+async function obtainGateNarrative(ev: GateEvidence): Promise<{ text: string } | null> {
+  gaterSeq += 1;
+  const gater = agent(`门禁证据员-${gaterSeq}`, { system: GATER_SYSTEM, model: refOf(TIER.build) });
+  const need: FieldNeed[] = [
+    { key: "gate", kind: "str" },
+    { key: "contentFailures", kind: "strlist" },
+    { key: "envBlocked", kind: "str" },
+  ];
+  let raw = await gater.ask<string>(gateAskText(ev, gateBaseSha));
+  let got = await obtainFields(gater, raw, need);
+  if (got !== null) {
+    const problems = gateNarrativeProblems(got.fields, ev);
+    if (problems.length > 0) {
+      raw = await gater.ask<string>(fixFormatAsk(problems, "S11 门禁证据的程序校验"));
+      got = await obtainFields(gater, raw, need);
+      if (got !== null && gateNarrativeProblems(got.fields, ev).length > 0) got = null;
+    }
+  }
+  if (got === null) return null;
+  return { text: fitText(stripVerdictBlocks(got.body), 6000) };
 }
 async function closeTheBooks(items: Finding[], issueLink: string): Promise<{ p2Closed: boolean; lines: string[]; leftover: Finding[]; discussedNow: string[] }> {
   const inP2 = items.filter((it) => it.scope === "in" && it.level === "P2" && !transferred.includes(it.id));
@@ -2592,7 +2681,7 @@ async function ciFailureText(runs: CiRun[]): Promise<string> {
 // waitRounds 轮）；NOT_RUN、或 FAIL 且基线同为 FAIL → 用本地全量门禁替代（先找 PR 评论里的证据，
 // 再补跑 CI 独有门禁，结果贴回 PR）；FAIL 且基线不为红 → 等同 CI 红，回 S14；两者都找不到 → 停在人这一侧。
 async function settleCi(prHead: string, waitRounds: number): Promise<CiSettle> {
-  const unreadable = (what: string): CiSettle => ({ kind: "stop", reason: `读不到 ${what} 的 Actions run（gh api actions/runs?head_sha=… 重试后仍失败）——CI 结论判不了，不自动推进` });
+  const unreadable = (what: string): CiSettle => ({ kind: "stop", reason: `读不到 ${what} 的 Actions run（gh api actions/runs?head_sha=… 失败；瞬时错误已自动退避重试）——CI 结论判不了，不自动推进` });
   let runs = await ciRunsFor(prHead);
   if (runs === null) return unreadable(`PR 头 ${prHead.slice(0, 8)}`);
   let state: CiState = ciStateOf(runs);
@@ -2703,7 +2792,7 @@ phase("读取 issue 并确定起点");
 const issueLink = `https://github.com/${repo}/issues/${issueNum}`;
 const entryIssue = await fetchIssue();
 if (entryIssue === null) {
-  return entryRejected(`读不到 ${repo}#${issueNum}（gh issue view 重试 ${CMD_RETRY_CAP} 次仍失败）——检查本机 GitHub 连通性与 gh 登录态`);
+  return entryRejected(`读不到 ${repo}#${issueNum}（gh issue view 失败；瞬时错误已自动退避重试，最多 ${CMD_RETRY_CAP} 次）——检查 issue 编号是否存在、本机 GitHub 连通性与 gh 登录态`);
 }
 issueTitle = entryIssue.title;
 issueBody = entryIssue.body;
@@ -2713,13 +2802,13 @@ const entryStatusLabels = statusLabelsOf(entryIssue.labels);
 currentLabel = entryStatus === "" ? "in-progress" : entryStatus;
 const baseRun = await withRetry("取远端 main 基线", (label) => runGh(label, ["api", `repos/${repo}/commits/main`, "--jq", ".sha"]));
 if (baseRun.exitCode !== 0) {
-  return entryRejected(`取不到远端 main 基线（gh api repos/${repo}/commits/main 重试后仍失败）：${baseRun.stderr.slice(-300)}`);
+  return entryRejected(`取不到远端 main 基线（gh api repos/${repo}/commits/main 失败；瞬时错误已自动退避重试）：${baseRun.stderr.slice(-300)}`);
 }
 mainSha = baseRun.stdout.trim();
 baseline = `main@${mainSha.slice(0, 8)}`;
 const prHits = await findPr();
 if (prHits === null) {
-  return entryRejected(`查找任务 PR 失败（gh pr list --search "Closes #${issueNum}" in:body 重试后仍失败）`);
+  return entryRejected(`查找任务 PR 失败（gh pr list --search "Closes #${issueNum}" in:body 失败；瞬时错误已自动退避重试）`);
 }
 const openHits = prHits.filter((h) => h.state === "open");
 if (openHits.length > 1) {
@@ -2765,12 +2854,11 @@ if (!tierPicked.ok) {
   ]);
 }
 const TIER = tierPicked.sel;
-ladderSize = TIER.ladder.length;
 const MODELS = { build: TIER.build.id, planner: TIER.planner.id, reviewer: TIER.reviewer.id, judge: TIER.judge.id };
 const MREF = { planner: refOf(TIER.planner), reviewer: refOf(TIER.reviewer), judge: refOf(TIER.judge) };
 for (const note of TIER.notes) log(note);
 log(
-  `模型档：${TIER.tier}；施工 / 修订起点 ${MODELS.build}；施工规划 / 自审 ${MODELS.planner}；内容审查 ${MODELS.reviewer}；独立验收 ${MODELS.judge}；修订升级链 ${TIER.ladder.map((m) => m.id).join(" → ")}`,
+  `模型档：${TIER.tier}；施工 / 门禁证据 / 修订 ${MODELS.build}；施工规划 / 自审 ${MODELS.planner}；内容审查 ${MODELS.reviewer}；独立验收 ${MODELS.judge}；修订满 ${REVISE_CAP} 轮不出环即 blocked，不升级模型`,
 );
 
 // ────────────────────────── 阶段二：S8 接手与续跑同步 ──────────────────────────
@@ -2790,7 +2878,7 @@ if (coCheck.exitCode !== 0) {
 }
 const fetched = await withRetry("拉取远端", (label) => runGitLong(label, ["-C", checkout, "fetch", "origin"], FETCH_TIMEOUT_MS, OUTPUT_TAIL));
 if (fetched.exitCode !== 0) {
-  return await stopWithNotice("【情况说明】ready-to-merged 停止：拉取远端失败", [`git fetch origin 重试后仍失败：${fetched.stderr.slice(-400)}`]);
+  return await stopWithNotice("【情况说明】ready-to-merged 停止：拉取远端失败", [`git fetch origin 失败（瞬时错误已自动退避重试）：${fetched.stderr.slice(-400)}`]);
 }
 const localBranches = await branchesForIssue("heads");
 const remoteBranches = await branchesForIssue("remotes");
@@ -2878,7 +2966,7 @@ planText = planFromComments(entryIssue.comments);
 if (prHit !== null) {
   const pr0 = await fetchPr(prNumber);
   if (pr0 === null) {
-    return await stopWithNotice("【情况说明】ready-to-merged 停止：读不到任务 PR", [`PR #${prNumber}（${prUrl}）读取重试后仍失败`]);
+    return await stopWithNotice("【情况说明】ready-to-merged 停止：读不到任务 PR", [`PR #${prNumber}（${prUrl}）读取失败（瞬时错误已自动退避重试）`]);
   }
   const rs = resumeStart(pr0.comments, pr0.headRefOid);
   start = rs.start;
@@ -2895,15 +2983,8 @@ if (prHit !== null) {
     }
   }
   const tails = tailsOf(pr0.comments);
-  // 修订轮数与施工模型档回填：上一条 S15 之后累计的 S14 轮数（S15 退回不计上限）
-  let since = 0;
-  for (let i = tails.length - 1; i >= 0; i--) {
-    const st = fieldStrOr(tails[i], "stage", "");
-    if (st === "S15") break;
-    if (st === "S14") since += 1;
-  }
-  ladderIndex = Math.min(Math.floor(since / REVISE_CAP), TIER.ladder.length - 1);
-  reviseRounds = since % REVISE_CAP;
+  // 出环前的修订轮数回填（S15 退回施工不经 S14，不计入）
+  reviseRounds = reviseCountFromTails(tails);
   s15Returns = tails.filter((t) => fieldStrOr(t, "stage", "") === "S15" && !fieldBoolOr(t, "mergeable", false)).length;
   // 已开过讨论的范围外发现：续跑补登记时不重复开
   for (const t of tails) {
@@ -3011,8 +3092,7 @@ while (queue.length > 0) {
   } else if (step === "S10") {
     phase("按规划施工");
     builderSeq += 1;
-    const rung = TIER.ladder[ladderIndex];
-    const builder = agent(`施工者-${builderSeq}`, { system: BUILDER_SYSTEM, model: refOf(rung) });
+    const builder = agent(`施工者-${builderSeq}`, { system: BUILDER_SYSTEM, model: refOf(TIER.build) });
     const remoteBefore = await remoteSha();
     const mainBefore = await mainDirty();
     const returned = todo;
@@ -3074,7 +3154,7 @@ while (queue.length > 0) {
       repo,
       branch,
       commits: await commitCount(),
-      model: rung.id,
+      model: TIER.build.id,
       returnedFromJudge: returned.length,
     });
   } else if (step === "S11") {
@@ -3090,7 +3170,7 @@ while (queue.length > 0) {
     } else {
       const f = await withRetry("拉取远端", (label) => runGitLong(label, ["-C", wtPath, "fetch", "origin"], FETCH_TIMEOUT_MS, OUTPUT_TAIL));
       if (f.exitCode !== 0) {
-        return await stopWithNotice("【情况说明】ready-to-merged 停止：拉取远端失败", [`git fetch origin 重试后仍失败：${f.stderr.slice(-400)}`]);
+        return await stopWithNotice("【情况说明】ready-to-merged 停止：拉取远端失败", [`git fetch origin 失败（瞬时错误已自动退避重试）：${f.stderr.slice(-400)}`]);
       }
       // 变基前先核对本地与远端任务分支的关系：只有「本地领先」是可变基可推送的；落后就快进，分叉就停。
       const remoteTip = await remoteSha();
@@ -3166,8 +3246,18 @@ while (queue.length > 0) {
           if (rejected.length > 0) {
             return await stopWithNotice("【情况说明】ready-to-merged 停止：门禁命令超时或被拒", rejected.map((c) => `${c.name}：${c.tail.slice(-500)}`));
           }
+          // S11 的模型调用（阶段表：门禁证据由 Flash / MiMo / Flash 写）：程序已实跑并留下原始输出，模型只读
+          // 输出写证据说明；尾块 gate 与退出码对账，取不到或对不上不路由。
+          const narrative = await obtainGateNarrative(ev);
+          if (narrative === null) {
+            return await stopWithNotice("【情况说明】ready-to-merged 停止：S11 门禁证据的 verdict 取不到", [
+              "S11 的回答两次都没有合格的 verdict 尾块（gate / contentFailures / envBlocked），或尾块 gate 与程序的退出码结论两次都对不上",
+              `程序的退出码结论：${ev.passed ? "PASS" : "FAIL"}（${ev.cmds.map((c) => `${c.name} 退出码 ${c.exitCode}`).join("；")}）`,
+            ]);
+          }
+          gateNarrativeText = narrative.text;
           if (!ev.passed) {
-            fixerReason = `本地门禁 FAIL：\n\n${gateFailureText(ev.cmds)}`;
+            fixerReason = `本地门禁 FAIL：\n\n${gateNarrativeText}\n\n原始失败输出：\n${gateFailureText(ev.cmds)}`;
             log("S11：本地门禁 FAIL，转 S14");
             const stopGate = await routeToRevise("本地门禁反复 FAIL", [`最近一次失败的输出尾部：\n${gateFailureText(ev.cmds).slice(-3000)}`]);
             if (stopGate !== null) return stopGate;
@@ -3179,7 +3269,7 @@ while (queue.length > 0) {
               const p = await runPush(remoteBefore);
               const out = `${p.stdout}\n${p.stderr}`;
               if (p.exitCode !== 0 && HOOK_REJECT.test(out) && HOOK_QUALITY.test(out)) {
-                fixerReason = `推送到任务分支时被本地 pre-push 钩子挡下（钩子在推送前重跑 typecheck:all 与 test:all，没过就拒推）——请修到它们在钩子环境里也通过，不得用 --no-verify 或 SKIP_PUSH_CHECK 绕过：\n\n${out.slice(-6000)}`;
+                fixerReason = `推送到任务分支时被本地 pre-push 钩子挡下（钩子在推送前重跑 typecheck 与测试，推送触及 Python / embed-kit 的仓另跑 A 层门禁，没过就拒推）——请修到它们在钩子环境里也通过，不得用 --no-verify 或 SKIP_PUSH_CHECK 绕过：\n\n${out.slice(-6000)}`;
                 pushed = false;
                 const stopHook = await routeToRevise("推送反复被 pre-push 钩子挡下", [`钩子输出尾部：\n${out.slice(-3000)}`]);
                 if (stopHook !== null) return stopHook;
@@ -3207,7 +3297,7 @@ while (queue.length > 0) {
     phase("开 Draft PR 并写自审");
     const prNow = prExists ? await fetchPr(prNumber) : null;
     if (prExists && prNow === null) {
-      return await stopWithNotice("【情况说明】ready-to-merged 停止：读不到任务 PR", [`PR #${prNumber}（${prUrl}）读取重试后仍失败`]);
+      return await stopWithNotice("【情况说明】ready-to-merged 停止：读不到任务 PR", [`PR #${prNumber}（${prUrl}）读取失败（瞬时错误已自动退避重试）`]);
     }
     const hasSelfReview = prNow !== null && commentsOfStage(prNow.comments, "S12").length > 0;
     if (hasSelfReview) {
@@ -3294,7 +3384,7 @@ while (queue.length > 0) {
     }
     const prNow = await fetchPr(prNumber);
     if (prNow === null) {
-      return await stopWithNotice("【情况说明】ready-to-merged 停止：读不到任务 PR", [`PR #${prNumber}（${prUrl}）读取重试后仍失败`]);
+      return await stopWithNotice("【情况说明】ready-to-merged 停止：读不到任务 PR", [`PR #${prNumber}（${prUrl}）读取失败（瞬时错误已自动退避重试）`]);
     }
     // 进审查的前提：当前 HEAD 有本地门禁通过的证据
     if (evidenceHead !== headNow) {
@@ -3427,14 +3517,14 @@ while (queue.length > 0) {
       if (stopReview !== null) return stopReview;
     } else {
       todo = [];
+      reviseRounds = 0; // 出环（零 P0 + P1 全闭）：修订轮次上限只管「仍不出环」，出环后重新计数
       log(`S13：第 ${round} 轮零 P0 + P1 全闭，出环，进 S15`);
       queue = ["S15"];
     }
   } else if (step === "S14") {
     phase("按审查意见修订");
     fixerSeq += 1;
-    const rung = TIER.ladder[ladderIndex];
-    const fixer = agent(`修订者-${fixerSeq}`, { system: FIXER_SYSTEM, model: refOf(rung) });
+    const fixer = agent(`修订者-${fixerSeq}`, { system: FIXER_SYSTEM, model: refOf(TIER.build) });
     const remoteBefore = await remoteSha();
     const mainBefore = await mainDirty();
     const reason = fixerReason;
@@ -3479,19 +3569,19 @@ while (queue.length > 0) {
           "",
           `程序登记：已修 ${fixed.length} 条${fixed.length > 0 ? `（${fixed.join("、")}）` : ""}；未修 ${unfixed.length} 条${unfixed.length > 0 ? `（${unfixed.join("、")}）` : ""}；本轮修订原因：${reason === "" ? "按审查意见修订" : firstLineOf(reason)}`,
         ].join("\n"),
-        rung.id,
+        TIER.build.id,
         `${branch}@${head.slice(0, 8)}`,
         JSON.stringify({ stage: "S14", round: reviseTotal, fixed, unfixed, head, branch }),
       );
       if (posted === "") log("修订说明评论发布失败（续跑时按 PR 上最新的其他尾块定起点）");
     }
-    report({ event: "S14 修订", issue: issueNum, repo, round: reviseTotal, fixed, unfixed, model: rung.id });
+    report({ event: "S14 修订", issue: issueNum, repo, round: reviseTotal, fixed, unfixed, model: TIER.build.id });
     queue = prExists ? ["S11", "S13", "S15"] : ["S11", "S12", "S13", "S15"];
   } else if (step === "S15") {
     phase("独立验收并转 Ready");
     const prNow = await fetchPr(prNumber);
     if (prNow === null) {
-      return await stopWithNotice("【情况说明】ready-to-merged 停止：读不到任务 PR", [`PR #${prNumber}（${prUrl}）读取重试后仍失败`]);
+      return await stopWithNotice("【情况说明】ready-to-merged 停止：读不到任务 PR", [`PR #${prNumber}（${prUrl}）读取失败（瞬时错误已自动退避重试）`]);
     }
     if (prNow.state === "merged") return await mergedCleanup(prNumber, prNow.url);
     if (prNow.state !== "open") {

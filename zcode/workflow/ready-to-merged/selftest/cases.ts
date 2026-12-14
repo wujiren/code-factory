@@ -1,6 +1,6 @@
 // cases.ts —— 实跑前自测的样例与断言（由 gen.mjs 拼进 snippet 末尾；上方是被抽取的纯声明）。
-// 样例分 21 组（第 0 组是常量口径），按 gen.mjs 名单的纯函数归类；断言的期望值逐条对照 #21 的口径与协作规范
-// （§5 分级 / §7 转出 / §10 分支与冲突）写出，标「回归样例」的对应提交 9a7ec23 修掉的那几处误判。
+// 样例分 22 组（第 0 组是常量口径），按 gen.mjs 名单的纯函数归类；断言的期望值逐条对照 #21 的口径与协作规范
+// （§5 分级 / §7 转出 / §10 分支与冲突 / §11 提交署名）写出，标「回归样例」的对应提交 9a7ec23 修掉的那几处误判。
 // v0.1 起步：尚无实跑事故可取，标「回归样例」的是写样例时对照代码查出来并已修掉的问题
 // （findingKey 的 of、首行「P1 全闭」对账）；实跑暴露回归后，把真实形态补进对应组。
 
@@ -38,6 +38,8 @@ const issueRef = "21";
 const checkout = "/Users/u/workspace/essay-product";
 let prNumber = 0;
 let issueType = "bug";
+let branch = "fix-21-demo";
+let gateBaseSha = "0dd38e8e35d0affc05dd9ecf5f8e6c3b145af1c5";
 
 // ────────────────────────── 样例构造器 ──────────────────────────
 function mkFinding(p: Partial<Finding>): Finding {
@@ -60,7 +62,14 @@ eq("const/类型到提交type", [TYPE_TO_COMMIT["bug"], TYPE_TO_COMMIT["feature"
 eq("const/CI替代证据的补跑项", SUPPLEMENT_SCRIPTS, ["test:coverage", "knip"]);
 eq("const/指纹前缀", FINGERPRINT_PREFIX, "<!--wf-fp:");
 isTrue("const/钩子拒推行的识别", HOOK_REJECT.test("[pre-push] 拒绝推送：typecheck:all 未通过") && !HOOK_REJECT.test("remote rejected"), "本地 pre-push 钩子的拒推行");
-eq("const/质量门未过的三种措辞", ["typecheck:all 未通过", "test:all 未通过", "未安装依赖", "lint 未通过"].map((t) => HOOK_QUALITY.test(`[pre-push] 拒绝推送：${t}`)), [true, true, true, false]);
+eq(
+  "const/质量门未过的措辞要覆盖三仓的钩子",
+  ["typecheck:all 未通过", "test:all 未通过", "typecheck 未通过", "test 未通过", "unit 测试未通过", "embed-kit A 层门禁未通过", "未安装依赖", "lint 未通过", "分支名须为 type/N-slug", "禁止直推 main"].map((t) =>
+    HOOK_QUALITY.test(`[pre-push] 拒绝推送：${t}`),
+  ),
+  [true, true, true, true, true, true, true, false, false, false],
+);
+isTrue("const/质量门措辞按子串匹配不要求整行相等", HOOK_QUALITY.test("error: failed to push some refs\n[pre-push] 拒绝推送：typecheck 未通过\n"), "钩子输出前后还有 git 自己的报错行");
 eq("const/参与路由的尾块阶段", ROUTING_STAGES, ["S11", "S12", "S13", "S14", "S15", "S15g"]);
 
 // ────────────────────────── 第 1 组：isTransientFailure ──────────────────────────
@@ -285,6 +294,19 @@ isTrue("commit/标题没有type不合规", commitSubjectProblem("更新了登录
 isTrue("commit/冒号后没有空格不合规", commitSubjectProblem("feat:做了什么") !== "", "冒号后要有空格");
 isTrue("commit/标题只有一个字不合规", commitSubjectProblem("feat: a") !== "", "至少两个字");
 isTrue("commit/scope里带空格不合规", commitSubjectProblem("feat(a b): 做了什么") !== "", "scope 不含空白");
+// 提交署名（协作规范 §11）：入参是 git log --format=@@C@@%h %s%n%b 的输出，每段一个提交。
+const trailerLog = (commits: [string, string][]): string => commits.map(([s, b]) => `@@C@@${s}${b === "" ? "" : `\n${b}`}`).join("\n\n");
+eq("commit/每个提交都带署名trailer", commitTrailerProblems(trailerLog([["1111111 fix(a): 修了什么——为什么", "AI-Agent: zcode"], ["2222222 test(a): 加复现测试", "说明\n\nAI-Agent: zcode"]])), []);
+eq(
+  "commit/缺trailer的提交按标题点名",
+  commitTrailerProblems(trailerLog([["1111111 fix(a): 修了什么——为什么", "AI-Agent: zcode"], ["2222222 test(a): 加复现测试", ""]])),
+  ["提交「2222222 test(a): 加复现测试」末尾缺少 trailer「AI-Agent: zcode」"],
+);
+eq(
+  "commit/标题行里顺带提到AI-Agent不算署名",
+  commitTrailerProblems(trailerLog([["1111111 fix: 文里提到 AI-Agent: zcode 不是署名行", ""]])),
+  ["提交「1111111 fix: 文里提到 AI-Agent: zcode 不是署名行」末尾缺少 trailer「AI-Agent: zcode」"],
+);
 // 回归样例（提交 9a7ec23）：git log 的补丁是「新提交在前」，先红后绿不能依赖顺序，只看净增减。
 const redGreenNewFirst = "@@C@@\n-  it.fails(\"crashes on empty\", () => {\n+  it(\"crashes on empty\", () => {\n@@C@@\n+  it.fails(\"crashes on empty\", () => {\n";
 const redGreenOldFirst = "@@C@@\n+  it.fails(\"crashes on empty\", () => {\n@@C@@\n-  it.fails(\"crashes on empty\", () => {\n+  it(\"crashes on empty\", () => {\n";
@@ -470,6 +492,14 @@ eq("resume/最新一条是转出登记时按它之前的路由尾块定起点", 
 eq("resume/不认识的阶段从门禁重跑", resumeStart([vc("S99")], "h1").start, "S11");
 eq("resume/按时间序取参与路由的尾块", tailsOf([vc("S13", { p0: 0 }), vc("transfer", {}), vc("S14", { round: 1 }), { body: "没有尾块", url: "" }]).map((t) => t["stage"]), ["S13", "S14"]);
 eq("resume/按阶段取评论", commentsOfStage(s13Comments, "S13").length, 2);
+// 出环前的修订轮数（修订满 3 轮仍不出环即 blocked，不升级模型）：数上一条 S15、或上一条出环的 S13 之后的 S14。
+eq("revise/出环前的S14轮数", reviseCountFromTails(tailsOf([vc("S13", { p1: 2 }), vc("S14", { round: 1 }), vc("S11", { gate: "PASS" }), vc("S13", { p1: 1 }), vc("S14", { round: 2 }), vc("S11", { gate: "PASS" }), vc("S13", { p1: 1 })])), 2);
+eq("revise/出环后重新计数", reviseCountFromTails(tailsOf([vc("S13", { p1: 2 }), vc("S14", { round: 1 }), vc("S11", { gate: "PASS" }), vc("S13", { p0: 0, p1: 0 }), vc("S15", { mergeable: true }), vc("S14", { round: 2 })])), 1);
+// 出环后 CI 红且基线为绿：S15 直接回 S14（没有 S15 尾块）——这一轮从出环处重新计数
+eq("revise/出环后CI红直接回修订时没有S15尾块也从出环处计数", reviseCountFromTails(tailsOf([vc("S13", { p1: 2 }), vc("S14", { round: 1 }), vc("S11", { gate: "PASS" }), vc("S13", { p0: 0, p1: 0 }), vc("S15g", { gate: "PASS" }), vc("S14", { round: 2 }), vc("S11", { gate: "PASS" }), vc("S13", { p1: 1 }), vc("S14", { round: 3 })])), 2);
+eq("revise/S15退回施工不经S14所以不计", reviseCountFromTails(tailsOf([vc("S13", { p0: 0, p1: 0 }), vc("S15", { mergeable: false }), vc("S11", { gate: "PASS" }), vc("S13", { p1: 2 }), vc("S14", { round: 1 })])), 1);
+eq("revise/没有尾块是0轮", [reviseCountFromTails([]), reviseCountFromTails(tailsOf([vc("S11", { gate: "PASS" }), vc("S12", {}), vc("S13", { p0: 0, p1: 0 })]))], [0, 0]);
+eq("revise/一直没出环就一路累加", reviseCountFromTails(tailsOf([vc("S14", { round: 1 }), vc("S14", { round: 2 }), vc("S14", { round: 3 }), vc("S13", { p1: 1 })])), 3);
 const handoffs: IssueCommentData[] = [
   { body: "AI-Agent: zcode 接手（2026-12-12 09:00）。流程：…", url: "" },
   { body: "AI-Agent: ZCode（ready-to-merged workflow） 接手（2026-12-13 10:00）。流程：…", url: "" },
@@ -523,7 +553,7 @@ eq("queue/每个队列都恰好一个S15且在末位", allQueues.map((q) => q.fi
 eq("queue/每个队列都没有重复步骤", allQueues.map((q) => uniqSteps(q).length === q.length), new Array(allQueues.length).fill(true));
 eq("queue/S9与S10不排在已有PR的队列首位之后", allQueues.every((q) => q[0] !== "S9" || q.length === 6), true);
 
-// ────────────────────────── 第 19 组：模型三档与修订升级链 ──────────────────────────
+// ────────────────────────── 第 19 组：模型三档（正常 / Flash 不可用 / MiMo 不可用） ──────────────────────────
 const START = "account:bigmodel-start-plan";
 const CODING = "account:bigmodel-individual-coding-plan";
 const MIMO = "xiaomi-mimo-token-plan";
@@ -543,8 +573,8 @@ const tierNormal = selectTier(invNormal);
 isTrue("tier/清单齐全走正常档", tierNormal.ok && tierNormal.sel.tier === "normal", "Flash + MiMo + GLM-5.4 都在");
 if (tierNormal.ok) {
   const s = tierNormal.sel;
+  // #21 降级表「正常」列：S10 / S11 / S14 Flash，S9 / S12 / S13 MiMo，S15 GLM-5.4
   eq("tier/正常档的四个角色", [s.build.id, s.planner.id, s.reviewer.id, s.judge.id], [FLASH_ID, MIMO_ID, MIMO_ID, GLM_MAX_ID]);
-  eq("tier/正常档的修订升级链", s.ladder.map((m) => m.id), [FLASH_ID, MIMO_ID, GLM_HIGH_ID]);
   eq("tier/正常档没有备注", s.notes, []);
   eq("tier/角色的档位", [s.build.level, s.planner.level, s.reviewer.level, s.judge.level], ["high", "enabled", "enabled", "max"]);
 }
@@ -553,8 +583,8 @@ const tierNoFlash = selectTier(invNoFlash);
 isTrue("tier/缺Flash走Flash不可用档", tierNoFlash.ok && tierNoFlash.sel.tier === "flashMissing", "施工改 MiMo、审查改 GLM-5.4");
 if (tierNoFlash.ok) {
   const s = tierNoFlash.sel;
+  // 「Flash 不可用」列：S10 / S11 / S14 MiMo，S9 / S12 MiMo，S13 GLM-5.4（施工者 ≠ 审查者）
   eq("tier/缺Flash时施工与修订用MiMo、审查用GLM-5.4（施工者≠审查者）", [s.build.id, s.planner.id, s.reviewer.id, s.judge.id], [MIMO_ID, MIMO_ID, GLM_HIGH_ID, GLM_MAX_ID]);
-  eq("tier/缺Flash时升级链止于GLM-5.4", s.ladder.map((m) => m.id), [MIMO_ID, GLM_HIGH_ID]);
   isTrue("tier/缺Flash的备注写明替代去向", s.notes[0].includes("Flash 不可用") && s.notes[0].includes(MIMO_ID) && s.notes[0].includes(GLM_HIGH_ID), `实际 ${s.notes[0]}`);
 }
 const invNoMimo: GenModelRow[] = [invNormal[0], invNormal[1], invNormal[3]];
@@ -562,8 +592,8 @@ const tierNoMimo = selectTier(invNoMimo);
 isTrue("tier/缺MiMo走MiMo不可用档", tierNoMimo.ok && tierNoMimo.sel.tier === "mimoMissing", "S9 / S12 / S13 改 GLM-5.4，独立性靠输入隔离");
 if (tierNoMimo.ok) {
   const s = tierNoMimo.sel;
+  // 「MiMo 不可用」列：S9 / S12 / S13 GLM-5.4，S10 / S11 / S14 仍 Flash，S15 仍 GLM-5.4
   eq("tier/缺MiMo时施工仍是Flash、规划与审查用GLM-5.4", [s.build.id, s.planner.id, s.reviewer.id, s.judge.id], [FLASH_ID, GLM_HIGH_ID, GLM_HIGH_ID, GLM_MAX_ID]);
-  eq("tier/缺MiMo时升级链", s.ladder.map((m) => m.id), [FLASH_ID, GLM_HIGH_ID]);
 }
 const tierNeither = selectTier([invNormal[0]]);
 isTrue("tier/Flash与MiMo同时不可用则入口即停", !tierNeither.ok, "只剩一个模型时独立审查在结构上不可能存在");
@@ -577,11 +607,9 @@ if (!tierEmpty.ok) isTrue("tier/未嵌入清单的说明写明先生成", tierEm
 const tierDisabledFlash = selectTier([invNormal[0], invNormal[2], invNormal[3], mrow(CODING, "GLM-5.3-Flash", "BigModel Individual Coding Plan", ["high"], "额度用尽")]);
 isTrue("tier/disabled的行不可用并落Flash不可用档", tierDisabledFlash.ok && tierDisabledFlash.sel.tier === "flashMissing" && tierDisabledFlash.sel.notes[0].includes("disabled"), "disabled 行不算在场");
 const tierNoGlmHigh = selectTier([mrow(START, "GLM-5.4", "Start Plan", ["max"]), invNormal[1], invNormal[2]]);
-isTrue("tier/正常档缺GLM-5.4的high档仍可开工", tierNoGlmHigh.ok && tierNoGlmHigh.sel.tier === "normal", "GLM-5.4$high 只影响升级链的终点");
-if (tierNoGlmHigh.ok) {
-  eq("tier/缺GLM-5.4$high时升级链止于MiMo", tierNoGlmHigh.sel.ladder.map((m) => m.id), [FLASH_ID, MIMO_ID]);
-  isTrue("tier/升级链被截短时留备注", tierNoGlmHigh.sel.notes[0].includes("修订升级链止于 MiMo"), `实际 ${tierNoGlmHigh.sel.notes[0]}`);
-}
+isTrue("tier/正常档缺GLM-5.4的high档仍可开工", tierNoGlmHigh.ok && tierNoGlmHigh.sel.tier === "normal" && tierNoGlmHigh.ok && tierNoGlmHigh.sel.notes.length === 0, "GLM-5.4$high 只在两个降级档用得到");
+const tierNoMimoNoHigh = selectTier([mrow(START, "GLM-5.4", "Start Plan", ["max"]), invNormal[1]]);
+isTrue("tier/缺MiMo又缺GLM-5.4的high档则入口即停", !tierNoMimoNoHigh.ok && tierNoMimoNoHigh.problems.some((p) => p.includes("顶替的 GLM-5.4$high 也不可用")), "MiMo 不可用档要求 S9 / S12 / S13 有 GLM-5.4 顶上");
 const tierTeamFlash = selectTier([invNormal[0], invNormal[2], mrow(TEAM, "GLM-5.3-Flash", "BigModel Team Coding Plan", ["high"])]);
 isTrue("tier/Flash只在没点名的提供方时按缺Flash处理", tierTeamFlash.ok && tierTeamFlash.sel.tier === "flashMissing", "没点名的提供方永不自动选；有 GLM-5.4$high 顶替就落降级档");
 {
@@ -608,6 +636,32 @@ isFalse("tasksh/全新接手不带force", tsPlain.includes("--force"), "force �
 isTrue("tasksh/续做时带force", taskShScript(true).includes(`task.sh new ${issueRef} --force`), "只建 worktree，不改标签、不留评论");
 isTrue("tasksh/先补PATH再执行", tsPlain.startsWith(SH_PATH_PREFIX), "GUI 启动的工具 PATH 常缺 pnpm");
 eq("tasksh/接手用的新workflow署名", AGENT_LABEL, "ZCode（ready-to-merged workflow）");
+
+// ────────────────────────── 第 21 组：S11 门禁证据的 ask 与对账 ──────────────────────────
+const evPass: GateEvidence = {
+  head: "aaaa1111bbbb2222cccc3333",
+  branch,
+  startedAt: "2026-12-14T10:00:00+0800",
+  endedAt: "2026-12-14T10:10:00+0800",
+  passed: true,
+  cmds: [{ name: "pnpm check", exitCode: 0, seconds: "600", tail: "x".repeat(5000), rejected: false }],
+};
+const evFail: GateEvidence = {
+  ...evPass,
+  passed: false,
+  cmds: [{ name: "pnpm check", exitCode: 1, seconds: "120", tail: "y".repeat(20000), rejected: false }],
+};
+const gaPass = gateAskText(evPass, gateBaseSha);
+isTrue("gate/ask带issue、分支、头的短sha与基线", gaPass.includes(`${repo}#${issueRef} 的任务分支 ${branch}（HEAD aaaa1111，基线 main@0dd38e8e）`), `实际 ${gaPass.split("\n")[0]}`);
+isTrue("gate/ask逐命令给出退出码与耗时", gaPass.includes("### pnpm check（退出码 0，耗时 600s）"), "模型要能看到每条命令的退出码");
+eq("gate/通过的命令只给输出结尾", [gaPass.includes("x".repeat(GATE_ASK_PASS_CHARS)), gaPass.includes("x".repeat(GATE_ASK_PASS_CHARS + 1))], [true, false]);
+const gaFail = gateAskText(evFail, gateBaseSha);
+eq("gate/失败的命令给足失败现场", [gaFail.includes("y".repeat(GATE_ASK_FAIL_CHARS)), gaFail.includes("y".repeat(GATE_ASK_FAIL_CHARS + 1))], [true, false]);
+isTrue("gate/命令被拒时ask里点明", gateAskText({ ...evPass, cmds: [{ name: "pnpm check", exitCode: -1, seconds: "0", tail: "", rejected: true }] }, gateBaseSha).includes("命令超时或被拒"), "被拒的命令没有可信输出");
+eq("gate/尾块与退出码一致没有问题", [gateNarrativeProblems({ gate: "PASS" }, evPass), gateNarrativeProblems({ gate: "FAIL" }, evFail)], [[], []]);
+isTrue("gate/退出码全0却写FAIL要对账出来", gateNarrativeProblems({ gate: "FAIL" }, evPass).length === 1 && gateNarrativeProblems({ gate: "FAIL" }, evPass)[0].includes("结论以退出码为准"), "路由只认退出码");
+isTrue("gate/有失败却写PASS要对账出来", gateNarrativeProblems({ gate: "PASS" }, evFail).length === 1, "模型放水不生效");
+isTrue("gate/gate不是PASS或FAIL不过", gateNarrativeProblems({ gate: "pass" }, evPass).length === 1 && gateNarrativeProblems({ gate: "" }, evPass)[0].includes("只能是 PASS 或 FAIL"), "枚举值不放宽大小写");
 
 // ────────────────────────── 汇总 ──────────────────────────
 log(`selftest：${passed + failed} 个断言，${passed} 过，${failed} 败`);
