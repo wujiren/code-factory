@@ -1118,7 +1118,9 @@ function transferBody(item: Finding, source: string): string {
     `AI-Agent: ${AGENT_LABEL}`,
   ].join("\n");
 }
-function discussionBody(item: Finding, issueUrl: string, prLink: string): string {
+// 范围外发现的讨论正文：署名沿用评论的口径（工具、模型、基线、证据出处），讨论开在验收评论发布之前，
+// 所以出处指向 PR 的独立验收评论而不是它的链接。
+function discussionBody(item: Finding, issueUrl: string, prLink: string, source: { model: string; base: string }): string {
   return [
     `来自 ${issueUrl} 的施工验收（PR：${prLink}），范围外发现，按「只开讨论、不回退 PR」处理。`,
     "",
@@ -1129,7 +1131,7 @@ function discussionBody(item: Finding, issueUrl: string, prLink: string): string
     "",
     "---",
     "",
-    `AI-Agent: ${AGENT_LABEL}`,
+    `AI-Agent: ${AGENT_LABEL}｜模型：${source.model}｜基线：${source.base}｜证据出处：${prLink} 的【方案审核】独立验收评论`,
   ].join("\n");
 }
 // 标签迁移的 REST 路径与参数构造：标签名里的冒号在 URL 路径段里必须编码。
@@ -1533,12 +1535,12 @@ async function discussTarget(): Promise<{ repoId: string; categoryId: string } |
     return null;
   }
 }
-async function createDiscussion(target: { repoId: string; categoryId: string }, title: string, body: string): Promise<string> {
+async function createDiscussion(target: { repoId: string; categoryId: string }, title: string, body: string): Promise<{ url: string; id: string }> {
   const r = await runGh("开讨论", [
     "api",
     "graphql",
     "-f",
-    "query=mutation($input:CreateDiscussionInput!){createDiscussion(input:$input){discussion{url}}}",
+    "query=mutation($input:CreateDiscussionInput!){createDiscussion(input:$input){discussion{id url}}}",
     "-F",
     `input[repositoryId]=${target.repoId}`,
     "-F",
@@ -1550,14 +1552,63 @@ async function createDiscussion(target: { repoId: string; categoryId: string }, 
   ]);
   if (r.exitCode !== 0) {
     log(`开讨论失败（gh 退出码 ${r.exitCode}）：${r.stderr.slice(-300)}`);
-    return "";
+    return { url: "", id: "" };
   }
   try {
-    const url = dig(JSON.parse(r.stdout), ["data", "createDiscussion", "discussion", "url"]);
-    return typeof url === "string" ? url : "";
+    const node = dig(JSON.parse(r.stdout), ["data", "createDiscussion", "discussion"]);
+    if (typeof node !== "object" || node === null) return { url: "", id: "" };
+    const d = node as Record<string, unknown>;
+    const url = d["url"];
+    const id = d["id"];
+    return { url: typeof url === "string" ? url : "", id: typeof id === "string" ? id : "" };
   } catch {
-    return "";
+    return { url: "", id: "" };
   }
+}
+// 讨论型内容的固定标签（AGENTS.md：讨论打 status:needs-decision）。加标签幂等，照状态标签迁移的做法带重试；
+// 打不上不影响收尾，由调用方在登记行里注明请人工补。
+async function labelDiscussion(discussionId: string): Promise<boolean> {
+  const parts = DISCUSS_REPO.split("/");
+  const owner = parts[0];
+  const name = parts.length > 1 ? parts[1] : "";
+  const q = await withRetry("读讨论标签编号", (label) =>
+    runGh(
+      label,
+      [
+        "api",
+        "graphql",
+        "-f",
+        "query=query($owner:String!,$name:String!,$labelName:String!){repository(owner:$owner,name:$name){label(name:$labelName){id}}}",
+        "-F",
+        `owner=${owner}`,
+        "-F",
+        `name=${name}`,
+        "-F",
+        "labelName=status:needs-decision",
+      ],
+    ),
+  );
+  if (q.exitCode !== 0) return false;
+  let labelId: unknown;
+  try {
+    labelId = dig(JSON.parse(q.stdout), ["data", "repository", "label", "id"]);
+  } catch {
+    return false;
+  }
+  if (typeof labelId !== "string" || labelId === "") return false;
+  const add = await withRetry("给讨论打 status:needs-decision", (label) =>
+    runGh(label, [
+      "api",
+      "graphql",
+      "-f",
+      "query=mutation($input:AddLabelsToLabelableInput!){addLabelsToLabelable(input:$input){labelable{ ... on Discussion { url }}}}",
+      "-F",
+      `input[labelableId]=${discussionId}`,
+      "-F",
+      `input[labelIds][]=${labelId}`,
+    ]),
+  );
+  return add.exitCode === 0;
 }
 
 // ────────────────────────── git 操作面（全部带 -C，不依赖会话工作目录） ──────────────────────────
@@ -1808,16 +1859,20 @@ function gateNarrativeProblems(fields: Record<string, unknown>, ev: GateEvidence
   if (gate !== "PASS" && gate !== "FAIL") return ["尾块 gate 只能是 PASS 或 FAIL"];
   return gate === truth ? [] : [`尾块 gate=${gate} 与程序的退出码结论（${truth}）不一致——结论以退出码为准，请对齐后再输出`];
 }
-// PR 评论里对应指定 HEAD 的本地门禁通过证据（续跑时内存里没有，从留痕回填）。
+// PR 评论里对应指定 HEAD 的本地门禁通过证据（续跑时内存里没有，从留痕回填）。同一 HEAD 上 S11 证据与 CI
+// 替代证据（S15g）都在时取 S11——它才有逐命令的退出码与耗时；只有 S15g 时才退而取它。（实跑 #114 续跑时
+// 原实现取了后发的 S15g，喂给独立验收的门禁摘要与出口的 verified 行都只剩补跑的 knip。）
 function evidenceCommentFor(comments: PrCommentData[], head: string): PrCommentData | null {
-  let hit: PrCommentData | null = null;
+  let gateHit: PrCommentData | null = null;
+  let subHit: PrCommentData | null = null;
   for (const c of comments) {
     const t = parseTailFields(c.body);
-    if (t !== null && ["S11", "S15g"].includes(fieldStrOr(t, "stage", "")) && fieldStrOr(t, "gate", "") === "PASS" && fieldStrOr(t, "head", "") === head) {
-      hit = c;
-    }
+    if (t === null || fieldStrOr(t, "gate", "") !== "PASS" || fieldStrOr(t, "head", "") !== head) continue;
+    const stage = fieldStrOr(t, "stage", "");
+    if (stage === "S11") gateHit = c;
+    else if (stage === "S15g") subHit = c;
   }
-  return hit;
+  return gateHit === null ? subHit : gateHit;
 }
 function substituteCommentFor(comments: PrCommentData[], head: string): PrCommentData | null {
   let hit: PrCommentData | null = null;
@@ -2319,18 +2374,20 @@ async function discussOutliers(items: Finding[], issueLink: string): Promise<{ l
   if (items.length === 0) return { lines, leftover };
   const target = await discussTarget();
   if (target === null) return { lines, leftover: items };
+  const source = { model: MODELS.judge, base: prBaseline() };
   for (const it of items) {
     if (discussed.length >= DISCUSS_CAP_PER_RUN) {
       leftover.push(it);
       continue;
     }
-    const url = await createDiscussion(target, `[${repo}#${issueRef}] ${it.title}`, discussionBody(it, issueLink, prUrl));
-    if (url === "") {
+    const d = await createDiscussion(target, `[${repo}#${issueRef}] ${it.title}`, discussionBody(it, issueLink, prUrl, source));
+    if (d.url === "" || d.id === "") {
       leftover.push(it);
       lines.push(`- ${it.id}「${it.title}」：讨论开不出，请人工转开（内容见本评论的隐藏清单）`);
     } else {
       discussed.push(it.id);
-      lines.push(`- ${it.id}「${it.title}」→ 讨论 ${url}`);
+      const labeled = await labelDiscussion(d.id);
+      lines.push(`- ${it.id}「${it.title}」→ 讨论 ${d.url}${labeled ? "" : "（status:needs-decision 标签没打上，请人工补）"}`);
     }
   }
   return { lines, leftover };

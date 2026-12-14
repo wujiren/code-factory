@@ -443,6 +443,13 @@ const evComments: PrCommentData[] = [
   vc("S15g", { gate: "PASS", head: "h2", cmds: ["pnpm check", "pnpm knip"] }, "替代证据"),
 ];
 eq("evidence/取对应HEAD的通过证据", [evidenceCommentFor(evComments, "h1")?.body.slice(0, 3), evidenceCommentFor(evComments, "h2")?.body.slice(0, 4), evidenceCommentFor(evComments, "h3")], ["证据一", "替代证据", null]);
+// 回归样例（实跑 #114 的续跑）：同一 HEAD 上 S11 证据与 CI 替代证据都在时，原实现取了后发的 S15g——
+// 喂给独立验收的门禁摘要与出口的 verified 行只剩补跑的 knip。
+eq(
+  "evidence/同一HEAD上S11与替代证据都在时取S11",
+  evidenceCommentFor([vc("S11", { gate: "PASS", head: "h2", cmds: ["pnpm check"] }, "门禁证据"), vc("S15g", { gate: "PASS", head: "h2", cmds: ["pnpm check", "pnpm knip"] }, "替代证据")], "h2")?.body.slice(0, 4),
+  "门禁证据",
+);
 eq("evidence/失败的门禁证据不取", evidenceCommentFor(evComments.slice(1, 2), "h2"), null);
 eq("evidence/CI替代证据按HEAD取", [substituteCommentFor(evComments, "h2")?.body.slice(0, 4), substituteCommentFor(evComments, "h1")], ["替代证据", null]);
 eq("evidence/证据摘要不含原始输出与隐藏块", evidenceSummaryOf("摘要行\n<!--verdict {}-->\n<details><summary>原始输出</summary>\n```\n很长\n```"), "摘要行");
@@ -525,9 +532,18 @@ const tbDefault = transferBody(mkFinding({ id: "P2-2", level: "P2", fix: "加一
 eq("transfer/没有验收口径时按改法与位置生成", tbDefault[2], "- 验收：按「改法」完成后，src/a.ts:1不再出现「为什么」所述问题，并有测试覆盖该改动。");
 isTrue("transfer/三字段冒号后都非空（issue-to-ready 按行首识别）", tbDefault.slice(0, 3).every((l) => /^- (出处|改法|验收)：\S/.test(l)), `实际 ${tbDefault.slice(0, 3).join(" / ")}`);
 isTrue("transfer/正文带本workflow署名", tb.endsWith(`AI-Agent: ${AGENT_LABEL}`), "转办 issue 要能回溯是谁开的");
-const db = discussionBody(mkFinding({ id: "S15-1", scope: "out", fix: "" }), "https://github.com/wujiren/essay-product/issues/21", "https://github.com/wujiren/essay-product/pull/9").split("\n");
+const db = discussionBody(mkFinding({ id: "S15-1", scope: "out", fix: "" }), "https://github.com/wujiren/essay-product/issues/21", "https://github.com/wujiren/essay-product/pull/9", {
+  model: "xiaomi-mimo-token-plan/mimo-v2.6-pro$enabled",
+  base: "fix-21-demo@aaaa1111",
+}).split("\n");
 isTrue("discuss/首行写明来源与不回退", db[0] === "来自 https://github.com/wujiren/essay-product/issues/21 的施工验收（PR：https://github.com/wujiren/essay-product/pull/9），范围外发现，按「只开讨论、不回退 PR」处理。", `实际 ${db[0]}`);
 eq("discuss/没有建议时如实写未给", db[5], "- 建议：（未给）");
+// 回归样例（实跑 #114 自动开的 essay-common #79）：署名只有工具名，没有模型、基线与出处。
+eq(
+  "discuss/署名带工具、模型、基线与出处",
+  db[db.length - 1],
+  `AI-Agent: ${AGENT_LABEL}｜模型：xiaomi-mimo-token-plan/mimo-v2.6-pro$enabled｜基线：fix-21-demo@aaaa1111｜证据出处：https://github.com/wujiren/essay-product/pull/9 的【方案审核】独立验收评论`,
+);
 
 // ────────────────────────── 第 17 组：标签迁移的参数与终检 ──────────────────────────
 eq("label/路径段里的冒号要编码", encodeLabelPath("status:proposal"), "status%3Aproposal");
