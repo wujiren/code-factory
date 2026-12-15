@@ -1,5 +1,7 @@
 # code-factory
 
+> ⚠️ **本仓库已并入 [wujiren/essay-common](https://github.com/wujiren/essay-common)**（2026-12-15 整仓合仓，保历史合并：方案见 [essay-common 讨论 #35](https://github.com/wujiren/essay-common/discussions/35)，跟踪 [issue #127](https://github.com/wujiren/essay-common/issues/127)）。技能与工作流在新仓 `skills/` `zcode/` 继续维护；安装入口改指新仓（`claude plugin marketplace add wujiren/essay-common`，marketplace 名仍为 `code-factory`，`claude plugin install <skill>@code-factory` 不变）；全部 open issue 已跨仓转移（essay-common #131–#138）。本仓即将归档（只读不删除）——历史提交、PR 与 issue 引用归档后仍可读。
+
 公共 Agent Skill 与 ZCode Workflow 仓库：一个地方维护可复用的技能和自动化工作流，供各 agent 与工作流共用。
 
 - **Skill**：遵循 Agent Skills 开放规范，一个技能 = `skills/<name>/` + `SKILL.md`。
