@@ -1,7 +1,7 @@
 # ready-to-merged（v0.1）
 
-把一个 `status:ready` 的 GitHub issue 从施工推进到「可合并」。设计源是 [code-factory#21](https://github.com/wujiren/code-factory/issues/21)
-（essay-common 讨论 #65 方案的入库版）；意图 / 复现 / 方案 / gate 归 [`issue-to-ready`](../issue-to-ready/README.md)。
+把一个 `status:ready` 的 GitHub issue 从施工推进到「可合并」。设计源是 code-factory#21
+（essay-common 讨论 #65 方案的入库版）；意图 / 复现 / 方案 / gate 归 `issue-to-ready`。
 **合并由维护者执行，脚本不提供合并命令，也不发【拍板记录】。**
 
 八个可执行单元：S8 接手 → S9 施工规划 → S10 施工 → S11 本地门禁留证 → S12 开 Draft PR 与自审 →
@@ -131,7 +131,7 @@ GitHub 原生）。workflow 只在护栏触发时把 issue 打成 `status:blocke
 
 ## 实跑前自测
 
-见 [selftest/](./selftest/README.md)：`node zcode/workflow/ready-to-merged/selftest/run.mjs`，
+见 `selftest/README.md`：`node zcode/workflow/ready-to-merged/selftest/run.mjs`，
 对 166 个纯声明跑断言（当前 372 个断言；node ≥ 22.6，22.18 之前的版本自动带类型剥离标记）。
 
 ## 实现取舍与已知缺口
@@ -217,8 +217,8 @@ Ready，待维护者合并）。实跑后另派只读子 agent 做了独立检�
 | `dwfrun-2b4bfdb5` | `0355749` | 同上 | 0 | 独立检查回修后的确认运行：修订累计从留痕回填为 1，出口的 notCovered 带上生产数据根的声明；零写入 |
 
 CI：PR 与基线的 CI 都是 FAIL（三仓 Actions 因账单未跑），走的是「基线同为 FAIL → 本地全量 `pnpm check` ＋ 补跑」这条替代路径。
-运行记录的落点在 essay-common（私有仓）：[复盘子贴 #81](https://github.com/wujiren/essay-common/discussions/81)、
-[独立检查汇编 #80](https://github.com/wujiren/essay-common/discussions/80)、[实施记录（#65 评论）](https://github.com/wujiren/essay-common/discussions/65#discussioncomment-20379440)。
+运行记录的落点在 essay-common（私有仓）：复盘子贴 #81、
+独立检查汇编 #80、实施记录（#65 评论）。
 
 ### 实跑暴露并回修的问题
 
@@ -231,11 +231,11 @@ CI：PR 与基线的 CI 都是 FAIL（三仓 Actions 因账单未跑），走的
 | 续跑入口没有回填已闭环的 P2，开讨论也不按已开清单过滤：对已判可合并的 PR 重跑，会重复开转办 task 与讨论 | 续跑后对着痕迹复核脚本发现；本次样本 P2 为零，没有被触发 | `d1f6b28` |
 | S15 退回施工不计入修订轮次上限，与 #21 配套规则 4 相悖 | 独立检查（P1） | `0355749`（见「实现取舍」第 5 条） |
 | CI 替代证据的补跑项只按一个仓标定，另两仓没有照 CI 步骤核对；实跑的替代证据评论对 CI 另有的 E2E job 只字未提 | 独立检查（P1） | `0355749`（见「实现取舍」第 10 条） |
-| 生产数据根没有机械写防护：子代理经仓根软链写数据卷不留 git 痕迹，事后核对看不到 | 独立检查（P1） | 部分修 `0355749`（任务文本红线、出口声明）；机械防护转 [code-factory#23](https://github.com/wujiren/code-factory/issues/23) |
+| 生产数据根没有机械写防护：子代理经仓根软链写数据卷不留 git 痕迹，事后核对看不到 | 独立检查（P1） | 部分修 `0355749`（任务文本红线、出口声明）；机械防护转 code-factory#23 |
 
 实跑没有走到的路径（仍只有手写样例）：P2 转办 task、修订与退回合计满 3 轮置 `status:blocked`、S15 退回施工、
 CI 补跑、契约红线停点、缺模型档的 blocked 评论、bug 先红后绿的识别、任务 PR 合并后的清标签收尾。
 
 | 版本 | 改了什么 | 为什么 | 对应 PR | 检查评论 |
 | --- | --- | --- | --- | --- |
-| v0.1 | 新增 S8–S15 全流程脚本与自测；按维护者 2026-12-14 的决定对齐（S11 调模型、修订不升级模型、钩子措辞认全三仓、提交署名校验）；按实跑暴露的问题回修 | 把 #21 的方案入库并实跑验证 | [#22](https://github.com/wujiren/code-factory/pull/22) | 独立检查（2026-12-14，五项）：P0 ×0、P1 ×3（两条已修，一条部分修并转出 code-factory#23）、P2 ×4 仅记录；[报告与处置表](https://github.com/wujiren/essay-common/discussions/80#discussioncomment-20379408) |
+| v0.1 | 新增 S8–S15 全流程脚本与自测；按维护者 2026-12-14 的决定对齐（S11 调模型、修订不升级模型、钩子措辞认全三仓、提交署名校验）；按实跑暴露的问题回修 | 把 #21 的方案入库并实跑验证 | #22 | 独立检查（2026-12-14，五项）：P0 ×0、P1 ×3（两条已修，一条部分修并转出 code-factory#23）、P2 ×4 仅记录；报告与处置表 |

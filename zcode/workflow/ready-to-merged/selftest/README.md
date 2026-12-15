@@ -1,9 +1,9 @@
 # ready-to-merged 实跑前自测（selftest）
 
 工作流脚本要经 ZCode 的工作流编译器才能启动（编译器只注册在用户以 `/workflow` 发起的主会话里），
-所以纯函数的逻辑在本地先跑一遍：`gen.mjs` 从 [`../ready-to-merged.dwf.ts`](../ready-to-merged.dwf.ts)
-按名单抽取纯声明，与 [`cases.ts`](./cases.ts) 拼成一个 snippet，再用 node 直接执行断言。
-机制照搬 [`../../issue-to-ready/selftest`](../../issue-to-ready/selftest/README.md)。
+所以纯函数的逻辑在本地先跑一遍：`gen.mjs` 从 `../ready-to-merged.dwf.ts`
+按名单抽取纯声明，与 `cases.ts` 拼成一个 snippet，再用 node 直接执行断言。
+机制照搬 `../../issue-to-ready/selftest`。
 
 ## 怎么跑
 
@@ -55,7 +55,7 @@ node zcode/workflow/ready-to-merged/selftest/run.mjs
 | 21 | `GateCmd`、`GateEvidence`、`GATE_ASK_PASS_CHARS`、`GATE_ASK_FAIL_CHARS`、`gateAskText`、`gateNarrativeProblems` | S11 门禁证据：ask 带 issue / 分支 / 头的短 sha 与基线，逐命令给退出码；通过的命令只给输出结尾、失败的给足失败现场、被拒的点明；尾块 `gate` 必须等于退出码结论——全 0 却写 FAIL、有失败却写 PASS、不是 PASS / FAIL 都对账出来 |
 
 自测只覆盖「进模型之前的程序判定」：提示词写得好不好、模型是否照尾块协议输出、阶段划分能否通过工作流编译器，
-都要靠真实启动。首次实跑（2026-12-14，essay-product #114，见[上级 README](../README.md#当前状态与版本记录)）
+都要靠真实启动。首次实跑（2026-12-14，essay-product #114，见上级 README「当前状态与版本记录」）
 暴露的程序侧回归已补进第 0 / 3 / 13 / 15 / 16 组。
 
 ## 怎么加样例
