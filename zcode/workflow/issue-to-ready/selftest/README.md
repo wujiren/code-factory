@@ -1,8 +1,8 @@
 # issue-to-ready 实跑前自测（selftest）
 
 v0.1、v0.2 两版都是到真实 issue 上才暴露回归（误判 blocked、成功命令被当瞬时失败重试）。
-本目录在实跑前先跑一遍纯函数样例：`gen.mjs` 从 [`../issue-to-ready.dwf.ts`](../issue-to-ready.dwf.ts)
-按名单抽取纯声明，与 [`cases.ts`](./cases.ts) 拼成一个 snippet，交给 ZCode 的
+本目录在实跑前先跑一遍纯函数样例：`gen.mjs` 从 `../issue-to-ready.dwf.ts`
+按名单抽取纯声明，与 `cases.ts` 拼成一个 snippet，交给 ZCode 的
 `EvalWorkflowSnippet`（dynamic-workflows SKILL.md §16.6）在实跑前同步执行。
 
 ## 怎么跑
